@@ -1,0 +1,1214 @@
+"""PDF 워터마크 후보 탐지 및 제거 엔진.
+
+페이지 콘텐츠 스트림을 직접 해석해서 텍스트/이미지/폼 XObject/표식(Artifact, OCG)/주석 단위로
+"제거 가능한 개체"를 찾고, 사용자가 고른 개체만 스트림에서 도려낸다.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+import pymupdf
+from PIL import Image, ImageChops
+
+KEYWORD_RE = re.compile(
+    r"water\s*mark|\bdemo\b|draft|\bsample\b|confidential|\btrial\b|evaluation|purchase"
+    r"|proprietary|워터마크|대외비|견본|샘플|기밀|사본|시험판|평가판|초안|www\.|https?://",
+    re.I,
+)
+LIST_THRESHOLD = 2.0      # 이 점수 이상이면 후보 목록에 표시
+DEFAULT_ON = 3.0          # 이 점수 이상이면 기본 선택
+
+KIND_LABEL = {
+    "text": "텍스트",
+    "image": "이미지",
+    "form": "스탬프(폼)",
+    "mc": "레이어/표식",
+    "annot": "주석",
+    "ink": "색상 요소",
+}
+
+# --------------------------------------------------------------------------- 토크나이저
+
+_WS = b"\x00\t\n\x0c\r "
+_DELIM = b"()<>[]{}/%"
+_ESC = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+_NUM_RE = re.compile(rb"^[+-]?(?:\d+\.?\d*|\.\d+)$")
+
+
+class Tok:
+    __slots__ = ("t", "v", "s", "e")
+
+    def __init__(self, t, v, s, e):
+        self.t, self.v, self.s, self.e = t, v, s, e
+
+
+class Op:
+    __slots__ = ("name", "args", "start", "end")
+
+    def __init__(self, name, args, start, end):
+        self.name, self.args, self.start, self.end = name, args, start, end
+
+
+class _Lexer:
+    def __init__(self, data: bytes):
+        self.d = data
+        self.i = 0
+        self.n = len(data)
+
+    def next(self) -> Optional[Tok]:
+        d, n = self.d, self.n
+        i = self.i
+        while i < n:
+            c = d[i]
+            if c in _WS:
+                i += 1
+            elif c == 0x25:
+                while i < n and d[i] not in b"\r\n":
+                    i += 1
+            else:
+                break
+        if i >= n:
+            self.i = n
+            return None
+        s = i
+        c = d[i]
+        if c == 0x28:  # (string)
+            depth, i, buf = 1, i + 1, bytearray()
+            while i < n and depth:
+                ch = d[i]
+                if ch == 0x5C:
+                    i += 1
+                    if i >= n:
+                        break
+                    e = d[i]
+                    if e in _ESC:
+                        buf.append(_ESC[e])
+                        i += 1
+                    elif 0x30 <= e <= 0x37:
+                        v = k = 0
+                        while i < n and k < 3 and 0x30 <= d[i] <= 0x37:
+                            v = v * 8 + d[i] - 0x30
+                            i += 1
+                            k += 1
+                        buf.append(v & 255)
+                    elif e in b"\r\n":
+                        i += 1
+                        if e == 13 and i < n and d[i] == 10:
+                            i += 1
+                    else:
+                        buf.append(e)
+                        i += 1
+                    continue
+                if ch == 0x28:
+                    depth += 1
+                elif ch == 0x29:
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                buf.append(ch)
+                i += 1
+            self.i = i
+            return Tok("str", bytes(buf), s, i)
+        if c == 0x3C:
+            if i + 1 < n and d[i + 1] == 0x3C:  # << dict >>
+                depth, i = 1, i + 2
+                while i < n and depth:
+                    if d[i : i + 2] == b"<<":
+                        depth += 1
+                        i += 2
+                    elif d[i : i + 2] == b">>":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                self.i = i
+                return Tok("dict", d[s:i], s, i)
+            j = d.find(b">", i)
+            j = n - 1 if j < 0 else j
+            hx = re.sub(rb"[^0-9A-Fa-f]", b"", d[i + 1 : j])
+            if len(hx) % 2:
+                hx += b"0"
+            self.i = j + 1
+            return Tok("str", bytes.fromhex(hx.decode()), s, j + 1)
+        if c == 0x5B:
+            self.i = i + 1
+            return Tok("[", None, s, i + 1)
+        if c == 0x5D:
+            self.i = i + 1
+            return Tok("]", None, s, i + 1)
+        if c in b"{})>":
+            self.i = i + 1
+            return Tok("junk", None, s, i + 1)
+        if c == 0x2F:  # /Name
+            i += 1
+            while i < n and d[i] not in _WS and d[i] not in _DELIM:
+                i += 1
+            raw = d[s + 1 : i]
+            raw = re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), raw)
+            self.i = i
+            return Tok("name", raw.decode("latin-1"), s, i)
+        while i < n and d[i] not in _WS and d[i] not in _DELIM:
+            i += 1
+        w = d[s:i]
+        self.i = i
+        if _NUM_RE.match(w):
+            return Tok("num", float(w), s, i)
+        return Tok("op", w.decode("latin-1"), s, i)
+
+
+def parse_ops(data: bytes) -> list[Op]:
+    lx = _Lexer(data)
+    ops: list[Op] = []
+    args: list = []
+    arr_stack: list[list] = []
+    first = None
+    while True:
+        tk = lx.next()
+        if tk is None:
+            break
+        if tk.t == "[":
+            arr_stack.append([])
+            if first is None:
+                first = tk.s
+            continue
+        if tk.t == "]":
+            if arr_stack:
+                arr = arr_stack.pop()
+                t = Tok("arr", arr, 0, tk.e)
+                if arr_stack:
+                    arr_stack[-1].append(t)
+                else:
+                    args.append(t)
+            continue
+        if arr_stack:
+            if tk.t in ("str", "num", "name", "dict"):
+                arr_stack[-1].append(tk)
+            continue
+        if tk.t == "op":
+            start = first if first is not None else tk.s
+            if tk.v == "BI":  # 인라인 이미지: ID 이후 바이너리 건너뛰기
+                while True:
+                    t2 = lx.next()
+                    if t2 is None or (t2.t == "op" and t2.v == "ID"):
+                        break
+                pos = lx.i if t2 is None else t2.e
+                m = re.compile(rb"\sEI(?=[\s]|$)").search(data, pos + 1)
+                end = m.end() if m else len(data)
+                lx.i = end
+                ops.append(Op("BI", [], start, end))
+            else:
+                ops.append(Op(tk.v, args, start, tk.e))
+            args, first = [], None
+            continue
+        if tk.t in ("num", "name", "str", "dict"):
+            if first is None:
+                first = tk.s
+            args.append(tk)
+    return ops
+
+
+# --------------------------------------------------------------------------- 리소스 해석
+
+_NAME_RE = re.compile(r"\s*/([^\s/<>\[\]()]+)")
+_REF_RE = re.compile(r"\s*(\d+)\s+\d+\s+R")
+_ANY_RE = re.compile(r"\s*(\[[^\]]*\]|/[^\s/<>\[\]()]+|\([^)]*\)|[^\s/<>\[\]()]+)")
+
+
+def _unhash(s: str) -> str:
+    return re.sub(r"#([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+
+def _balanced(text: str, i: int) -> int:
+    depth, n = 0, len(text)
+    while i < n:
+        if text.startswith("<<", i):
+            depth += 1
+            i += 2
+        elif text.startswith(">>", i):
+            depth -= 1
+            i += 2
+            if depth == 0:
+                return i
+        else:
+            i += 1
+    return n
+
+
+def _parse_name_dict(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    i = text.find("<<")
+    if i < 0:
+        return out
+    i += 2
+    n = len(text)
+    while i < n:
+        m = _NAME_RE.match(text, i)
+        if not m:
+            if text.startswith(">>", i):
+                break
+            i += 1
+            continue
+        name, i = _unhash(m.group(1)), m.end()
+        m2 = _REF_RE.match(text, i)
+        if m2:
+            out[name] = f"{m2.group(1)} 0 R"
+            i = m2.end()
+            continue
+        while i < n and text[i] in " \r\n\t":
+            i += 1
+        if text.startswith("<<", i):
+            j = _balanced(text, i)
+            out[name] = text[i:j]
+            i = j
+            continue
+        m3 = _ANY_RE.match(text, i)
+        if m3:
+            out[name] = m3.group(1)
+            i = m3.end()
+        else:
+            i += 1
+    return out
+
+
+def _xref_of(v: str) -> Optional[int]:
+    m = re.fullmatch(r"\s*(\d+)\s+\d+\s+R\s*", v or "")
+    return int(m.group(1)) if m else None
+
+
+def _inline_get(inline: str, key: str):
+    """인라인 Resources 딕셔너리 텍스트에서 최상위 키 값을 꺼낸다."""
+    m = re.search(r"/" + re.escape(key) + r"(?![^\s/<>\[\]()])", inline)
+    if not m:
+        return "null", ""
+    i = m.end()
+    m2 = _REF_RE.match(inline, i)
+    if m2:
+        return "xref", f"{m2.group(1)} 0 R"
+    while i < len(inline) and inline[i].isspace():
+        i += 1
+    if inline.startswith("<<", i):
+        return "dict", inline[i : _balanced(inline, i)]
+    return "null", ""
+
+
+class _FontDec:
+    def __init__(self, doc, xref: int):
+        sub = doc.xref_get_key(xref, "Subtype")[1].lstrip("/")
+        self.type0 = sub == "Type0"
+        self.map: dict[int, str] = {}
+        self.codelen = 2 if self.type0 else 1
+        t, v = doc.xref_get_key(xref, "ToUnicode")
+        if t == "xref":
+            try:
+                data = doc.xref_stream(int(v.split()[0])) or b""
+                self._parse_cmap(data.decode("latin-1"))
+            except Exception:
+                pass
+
+    def _parse_cmap(self, txt: str):
+        m = re.search(r"begincodespacerange\s*<([0-9A-Fa-f]+)>", txt)
+        if m:
+            self.codelen = max(1, len(m.group(1)) // 2)
+
+        def u16(h):
+            if len(h) % 2:
+                h += "0"
+            return bytes.fromhex(h).decode("utf-16-be", "replace")
+
+        for blk in re.findall(r"beginbfchar(.*?)endbfchar", txt, re.S):
+            for a, b in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]*)>", blk):
+                self.map[int(a, 16)] = u16(b)
+        for blk in re.findall(r"beginbfrange(.*?)endbfrange", txt, re.S):
+            for lo, hi, rest in re.findall(
+                r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(\[[^\]]*\]|<[0-9A-Fa-f]*>)", blk
+            ):
+                lo, hi = int(lo, 16), int(hi, 16)
+                if rest.startswith("["):
+                    for k, d in enumerate(re.findall(r"<([0-9A-Fa-f]*)>", rest)):
+                        self.map[lo + k] = u16(d)
+                else:
+                    base = u16(rest[1:-1])
+                    if base:
+                        for k in range(min(hi - lo + 1, 65536)):
+                            self.map[lo + k] = base[:-1] + chr(ord(base[-1]) + k)
+
+    def decode(self, raw: bytes) -> Optional[str]:
+        if self.map:
+            L = self.codelen
+            out = []
+            for i in range(0, len(raw) - L + 1, L):
+                out.append(self.map.get(int.from_bytes(raw[i : i + L], "big"), ""))
+            return "".join(out)
+        if self.type0:
+            return None
+        return raw.decode("cp1252", "replace")
+
+
+class _Res:
+    """페이지/폼의 Resources에서 이름 → 객체를 필요할 때 찾아 준다."""
+
+    def __init__(self, doc, owner_xref: int, cache: dict):
+        self.doc, self.cache = doc, cache
+        self.res_xref, self.inline = None, None
+        x, seen = owner_xref, 0
+        while x and seen < 30:
+            t, v = doc.xref_get_key(x, "Resources")
+            if t == "xref":
+                self.res_xref = int(v.split()[0])
+                break
+            if t == "dict":
+                self.inline = v
+                break
+            t, v = doc.xref_get_key(x, "Parent")
+            if t != "xref":
+                break
+            x, seen = int(v.split()[0]), seen + 1
+        self._sub: dict[str, tuple] = {}
+        self._memo: dict = {}
+
+    def sub(self, key: str):
+        """(이름→값 텍스트 dict, 간접객체번호 또는 None)"""
+        if key in self._sub:
+            return self._sub[key]
+        t, v = "null", ""
+        if self.res_xref:
+            t, v = self.doc.xref_get_key(self.res_xref, key)
+        elif self.inline:
+            t, v = _inline_get(self.inline, key)
+        owner = None
+        if t == "xref":
+            owner = int(v.split()[0])
+            v = self.doc.xref_object(owner, compressed=True)
+        out = (_parse_name_dict(v) if t != "null" and v else {}, owner)
+        self._sub[key] = out
+        return out
+
+    def font(self, name: str) -> Optional[_FontDec]:
+        xr = _xref_of(self.sub("Font")[0].get(name, ""))
+        if xr is None:
+            return None
+        k = ("font", xr)
+        if k not in self.cache:
+            try:
+                self.cache[k] = _FontDec(self.doc, xr)
+            except Exception:
+                self.cache[k] = None
+        return self.cache[k]
+
+    def xobject(self, name: str):
+        v = self.sub("XObject")[0].get(name, "")
+        xr = _xref_of(v)
+        if xr is None:
+            return None
+        k = ("xo", xr)
+        if k not in self.cache:
+            self.cache[k] = self.doc.xref_get_key(xr, "Subtype")[1].lstrip("/")
+        return xr, self.cache[k]
+
+    def alpha(self, name: str) -> Optional[float]:
+        v = self.sub("ExtGState")[0].get(name, "")
+        xr = _xref_of(v)
+        if xr is not None:
+            v = self.doc.xref_object(xr, compressed=True)
+        vals = [float(x) for x in re.findall(r"/(?:ca|CA)\s+([\d.]+)", v or "")]
+        return min(vals) if vals else None
+
+    def is_spot(self, cs_name: str) -> bool:
+        k = ("spot", cs_name)
+        if k not in self._memo:
+            v = self.sub("ColorSpace")[0].get(cs_name, "")
+            xr = _xref_of(v)
+            txt = self.doc.xref_object(xr, compressed=True) if xr else v
+            self._memo[k] = bool(re.match(r"\s*\[\s*/(Separation|DeviceN)\b", txt or ""))
+        return self._memo[k]
+
+    def hue_of(self, rgb, cs_name: Optional[str]) -> Optional[str]:
+        """색 이름. 별색은 옅은 농도(틴트)여도 100% 농도 기준으로 판단한다."""
+        if cs_name and self.is_spot(cs_name):
+            k = ("full", cs_name)
+            if k not in self._memo:
+                full = self.tint_to_rgb(cs_name, [1.0])
+                self._memo[k] = _hue_name(full) if full else None
+            return self._memo[k]
+        return _hue_name(rgb) if rgb else None
+
+    def tint_to_rgb(self, cs_name: str, vals: list) -> Optional[tuple]:
+        """Separation(별색) 등 이름 있는 색공간의 값 → 대략의 RGB."""
+        doc = self.doc
+        v = self.sub("ColorSpace")[0].get(cs_name, "")
+        xr = _xref_of(v)
+        txt = doc.xref_object(xr, compressed=True) if xr else v
+        if re.match(r"\s*\[\s*/ICCBased", txt or ""):
+            return _comps_to_rgb(vals)
+        m = re.match(r"\s*\[\s*/Separation\s*/[^\s/\[\]]+\s*(?:/[^\s/\[\]]+|\[[^\]]*\])\s*(\d+\s+0\s+R|<<.*>>)",
+                     txt or "", re.S)
+        if not m or not vals:
+            return None
+        try:
+            fn = m.group(1)
+            if fn.endswith("R"):  # 변환 함수가 간접 객체인 경우
+                fx = int(fn.split()[0])
+                fn_txt = doc.xref_object(fx, compressed=True)
+            else:  # 변환 함수가 색공간 배열 안에 직접 들어 있는 경우
+                fn_txt = fn
+
+            def nums(k, dflt):
+                mm = re.search(r"/" + k + r"\s*(\[[^\]]*\]|[-\d.]+)", fn_txt)
+                got = [float(x) for x in re.findall(r"-?[\d.]+", mm.group(1))] if mm else []
+                return got or dflt
+
+            c0, c1 = nums("C0", [0.0]), nums("C1", [1.0])
+            n = nums("N", [1.0])[0]
+            if not re.search(r"/FunctionType\s*2\b", fn_txt) or len(c0) != len(c1):
+                return None
+            t = min(1.0, max(0.0, vals[0])) ** n
+            return _comps_to_rgb([a + t * (b - a) for a, b in zip(c0, c1)])
+        except Exception:
+            return None
+
+    def ocg_name(self, name: str) -> Optional[str]:
+        xr = _xref_of(self.sub("Properties")[0].get(name, ""))
+        if xr is None:
+            return None
+        if self.doc.xref_get_key(xr, "Type")[1] == "/OCMD":
+            t, v = self.doc.xref_get_key(xr, "OCGs")
+            m = re.search(r"(\d+)\s+\d+\s+R", v or "")
+            if not m:
+                return None
+            xr = int(m.group(1))
+        t, v = self.doc.xref_get_key(xr, "Name")
+        return v if t != "null" else None
+
+    def xobject_target(self, name: str):
+        """리소스에서 XObject 항목을 지울 때 쓰는 (xref, key경로)."""
+        _, owner = self.sub("XObject")
+        if owner is not None:
+            return owner, name
+        if self.res_xref:
+            return self.res_xref, f"XObject/{name}"
+        return None
+
+
+# --------------------------------------------------------------------------- 콘텐츠 해석
+
+_ID = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def _mul(m, n):
+    a, b, c, d, e, f = m
+    A, B, C, D, E, F = n
+    return (a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D, e * A + f * C + E, e * B + f * D + F)
+
+
+@dataclass
+class Unit:
+    kind: str
+    key: tuple
+    start: int
+    end: int
+    text: str = ""
+    angle: float = 0.0
+    size: float = 0.0
+    color: Optional[tuple] = None
+    alpha: float = 1.0
+    area: float = 0.0
+    appended: bool = False
+    name: str = ""
+    xref: int = 0
+    label: str = ""
+    target: Optional[tuple] = None
+    fb: Optional[int] = None  # None이면 구간 삭제, 정수면 해당 Tr(렌더 모드)로 되돌리는 '투명 처리'
+
+
+# CMYK 모서리 색(대략적인 SWOP 인쇄색) 사이를 보간해서 RGB로 바꾼다.
+_CMY_CORNERS = {
+    (0, 0, 0): (255, 255, 255), (1, 0, 0): (0, 174, 239), (0, 1, 0): (236, 0, 140),
+    (0, 0, 1): (255, 242, 0), (1, 1, 0): (46, 49, 146), (1, 0, 1): (0, 166, 81),
+    (0, 1, 1): (237, 28, 36), (1, 1, 1): (60, 55, 50),
+}
+
+
+def _cmyk_to_rgb(c, m, y, k) -> tuple:
+    c, m, y, k = (min(1.0, max(0.0, x)) for x in (c, m, y, k))
+    rgb = [0.0, 0.0, 0.0]
+    for (a, b, d), col in _CMY_CORNERS.items():
+        w = (c if a else 1 - c) * (m if b else 1 - m) * (y if d else 1 - y)
+        for i in range(3):
+            rgb[i] += w * col[i]
+    return tuple((rgb[i] * (1 - k) + (35, 31, 32)[i] * k) / 255 for i in range(3))
+
+
+def _comps_to_rgb(vals) -> Optional[tuple]:
+    if len(vals) == 1:
+        return (vals[0],) * 3
+    if len(vals) == 3:
+        return tuple(vals)
+    if len(vals) == 4:
+        return _cmyk_to_rgb(*vals)
+    return None
+
+
+def _hue_name(rgb) -> Optional[str]:
+    """눈에 띄는 색이면 한글 색 이름, 무채색이면 None."""
+    import colorsys
+
+    h, s, v = colorsys.rgb_to_hsv(*rgb)
+    if s < 0.3 or v < 0.25:
+        return None
+    d = h * 360
+    for lim, name in ((15, "빨간색"), (45, "주황색"), (70, "노란색"), (150, "초록색"), (185, "청록색"),
+                      (255, "파란색"), (300, "보라색"), (345, "분홍색")):
+        if d < lim:
+            return name
+    return "빨간색"
+
+
+class _St:
+    __slots__ = ("ctm", "fill", "alpha", "font", "size", "cs", "tr", "stroke", "scs")
+
+    def __init__(self):
+        self.ctm, self.fill, self.alpha, self.font, self.size = _ID, None, 1.0, None, 0.0
+        self.cs, self.tr, self.stroke, self.scs = None, 0, None, None
+
+    def copy(self):
+        s = _St()
+        s.ctm, s.fill, s.alpha, s.font, s.size = self.ctm, self.fill, self.alpha, self.font, self.size
+        s.cs, s.tr, s.stroke, s.scs = self.cs, self.tr, self.stroke, self.scs
+        return s
+
+
+def _nums(op: Op) -> list[float]:
+    return [a.v for a in op.args if a.t == "num"]
+
+
+def _axis_deviation(m) -> float:
+    ang = math.degrees(math.atan2(m[1], m[0])) if (m[0] or m[1]) else 0.0
+    r = abs(ang) % 90
+    return min(r, 90 - r)
+
+
+def _text_of_stream(data: bytes, res: _Res, depth: int = 0) -> tuple[str, float, float, float]:
+    """폼 XObject 안쪽 텍스트와 대표 각도/투명도/글자크기."""
+    texts, ang, alpha, size = [], 0.0, 1.0, 0.0
+    for u in interpret(data, res, None, page_area=1.0, depth=depth + 1).units:
+        if u.kind in ("text", "form") and u.text:
+            texts.append(u.text)
+            ang = max(ang, u.angle)
+            alpha = min(alpha, u.alpha)
+            size = max(size, u.size)
+    return " ".join(texts), ang, alpha, size
+
+
+@dataclass
+class _Result:
+    units: list = field(default_factory=list)
+
+
+def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: float,
+              depth: int = 0) -> _Result:
+    doc = res.doc
+    out = _Result()
+    st = _St()
+    stack: list[_St] = []
+    mc: list[Optional[tuple]] = []
+    bt = None
+    tm = _ID
+    cur = None  # 현재 BT의 누적 상태
+    last_ink, last_ink_tr = None, 0
+    path_start, clip_pending = None, False
+    last_stream_start = boundaries[-1] if boundaries and len(boundaries) > 1 else None
+
+    def appended(pos: int) -> bool:
+        return last_stream_start is not None and pos >= last_stream_start
+
+    for op in parse_ops(data):
+        n = op.name
+        if n == "q":
+            stack.append(st.copy())
+        elif n == "Q":
+            if stack:
+                st = stack.pop()
+        elif n == "cm":
+            v = _nums(op)
+            if len(v) == 6:
+                st.ctm = _mul(tuple(v), st.ctm)
+        elif n == "gs":
+            if op.args and op.args[0].t == "name":
+                a = res.alpha(op.args[0].v)
+                if a is not None:
+                    st.alpha = a
+        elif n in ("g", "rg", "k"):
+            v = _nums(op)
+            st.cs = None
+            if n == "g" and len(v) == 1:
+                st.fill = (v[0],) * 3
+            elif n == "rg" and len(v) == 3:
+                st.fill = tuple(v)
+            elif n == "k" and len(v) == 4:
+                st.fill = _cmyk_to_rgb(*v)
+        elif n == "cs":
+            st.cs = op.args[0].v if op.args and op.args[0].t == "name" else None
+            if st.cs in ("DeviceGray", "DeviceRGB", "DeviceCMYK"):
+                st.cs = None
+            st.fill = None
+        elif n in ("sc", "scn"):
+            v = _nums(op)
+            rgb = res.tint_to_rgb(st.cs, v) if st.cs else _comps_to_rgb(v)
+            if rgb is not None:
+                st.fill = tuple(min(1.0, max(0.0, x)) for x in rgb)
+        elif n in ("G", "RG", "K"):
+            v = _nums(op)
+            st.scs = None
+            st.stroke = _comps_to_rgb(v) if len(v) in (1, 3, 4) else None
+        elif n == "CS":
+            st.scs = op.args[0].v if op.args and op.args[0].t == "name" else None
+            if st.scs in ("DeviceGray", "DeviceRGB", "DeviceCMYK"):
+                st.scs = None
+            st.stroke = None
+        elif n in ("SC", "SCN"):
+            v = _nums(op)
+            rgb = res.tint_to_rgb(st.scs, v) if st.scs else _comps_to_rgb(v)
+            if rgb is not None:
+                st.stroke = tuple(min(1.0, max(0.0, x)) for x in rgb)
+        elif n in ("m", "l", "c", "v", "y", "re", "h"):
+            if path_start is None:
+                path_start = op.start
+        elif n in ("W", "W*"):
+            clip_pending = True
+        elif n in ("S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n"):
+            if path_start is not None and not clip_pending and n != "n":
+                use_fill = n not in ("S", "s")
+                col, scs = (st.fill, st.cs) if use_fill else (st.stroke, st.scs)
+                hue = res.hue_of(col, scs)
+                if hue is None and n in ("B", "B*", "b", "b*"):
+                    hue, scs = res.hue_of(st.stroke, st.scs), st.scs
+                if hue:
+                    spot = bool(scs and res.is_spot(scs))
+                    out.units.append(Unit("ink", ("ink", hue, spot), path_start, op.end, name="shape",
+                                          color=col, appended=appended(path_start)))
+            path_start, clip_pending = None, False
+        elif n == "Tr":
+            v = _nums(op)
+            if v:
+                st.tr = int(v[0])
+        elif n in ("Td", "TD", "T*"):
+            last_ink = None
+        elif n == "Tf":
+            if op.args and op.args[0].t == "name":
+                st.font = op.args[0].v
+            v = _nums(op)
+            if v:
+                st.size = abs(v[-1])
+        elif n == "BT":
+            last_ink = None
+            bt, tm = op.start, _ID
+            cur = {"text": [], "raw": [], "angle": None, "size": 0.0, "ok": True}
+        elif n == "Tm":
+            v = _nums(op)
+            last_ink = None
+            if len(v) == 6:
+                tm = tuple(v)
+        elif n in ("Tj", "TJ", "'", '"'):
+            if cur is None:
+                continue
+            if last_ink is not None:  # 앞 글자 바로 뒤에 이어지는 글자라 삭제하면 위치가 밀린다
+                last_ink.fb = last_ink.fb if last_ink.fb is not None else last_ink_tr
+            last_ink = None
+            strs = []
+            for a in op.args:
+                if a.t == "str":
+                    strs.append(a.v)
+                elif a.t == "arr":
+                    strs.extend(x.v for x in a.v if x.t == "str")
+            fd = res.font(st.font) if st.font else None
+            shown = []
+            for s in strs:
+                cur["raw"].append(s)
+                dec = fd.decode(s) if fd else s.decode("cp1252", "replace")
+                if dec is None:
+                    cur["ok"] = False
+                else:
+                    cur["text"].append(dec)
+                    shown.append(dec)
+            hue = res.hue_of(st.fill, st.cs)
+            if hue and st.tr != 3:
+                chars = len("".join(shown).replace(" ", ""))
+                spot = bool(st.cs and res.is_spot(st.cs))
+                u = Unit("ink", ("ink", hue, spot), op.start, op.end, text="".join(shown), color=st.fill,
+                         size=chars, appended=appended(op.start))
+                if n in ("'", '"'):  # 줄 바꿈까지 하는 연산자는 삭제하면 줄이 밀린다
+                    u.fb = st.tr
+                    last_ink = None
+                else:
+                    last_ink, last_ink_tr = u, st.tr
+                out.units.append(u)
+            if cur["angle"] is None:
+                total = _mul(tm, st.ctm)
+                cur["angle"] = _axis_deviation(total)
+                cur["size"] = st.size * math.hypot(total[2], total[3])
+        elif n == "ET":
+            last_ink = None
+            if cur is not None and cur["raw"]:
+                txt = "".join(cur["text"]).strip() if cur["ok"] else ""
+                if cur["ok"] and not txt:
+                    key = None
+                elif txt:
+                    key = ("text", re.sub(r"\s+", "", txt))
+                else:
+                    key = ("text-raw", b"".join(cur["raw"]).hex())
+                if key:
+                    out.units.append(
+                        Unit("text", key, bt, op.end, text=txt, angle=cur["angle"] or 0.0,
+                             size=cur["size"], color=st.fill, alpha=st.alpha, appended=appended(bt))
+                    )
+            bt = cur = None
+        elif n in ("BDC", "BMC"):
+            entry = None
+            if n == "BDC" and op.args and op.args[0].t == "name":
+                tag = op.args[0].v
+                prop = op.args[1] if len(op.args) > 1 else None
+                if tag == "Artifact" and prop is not None and prop.t == "dict":
+                    if re.search(rb"/Subtype\s*/Watermark", prop.v):
+                        entry = (op.start, ("mc", "artifact-watermark"), "Artifact(Watermark)")
+                elif tag == "OC" and prop is not None and prop.t == "name":
+                    nm = res.ocg_name(prop.v)
+                    if nm:
+                        entry = (op.start, ("mc", "ocg", nm), f"레이어: {nm}")
+            mc.append(entry)
+        elif n == "EMC":
+            if mc:
+                e = mc.pop()
+                if e:
+                    out.units.append(Unit("mc", e[1], e[0], op.end, text=e[2], label=e[2],
+                                          appended=appended(e[0])))
+        elif n == "Do":
+            if not op.args or op.args[0].t != "name":
+                continue
+            nm = op.args[0].v
+            xo = res.xobject(nm)
+            if not xo:
+                continue
+            xref, sub = xo
+            det = abs(st.ctm[0] * st.ctm[3] - st.ctm[1] * st.ctm[2])
+            ctm_dev = _axis_deviation(st.ctm)
+            tgt = res.xobject_target(nm)
+            if sub == "Image":
+                g = lambda k: doc.xref_get_key(xref, k)[1]
+                key = ("image", g("Width"), g("Height"), g("Length"))
+                out.units.append(Unit("image", key, op.start, op.end, alpha=st.alpha, angle=ctm_dev,
+                                      area=det / page_area if page_area else 0, appended=appended(op.start),
+                                      name=nm, xref=xref, target=tgt,
+                                      label=f"이미지 {g('Width')}×{g('Height')}px"))
+            elif sub == "Form":
+                ck = ("form-data", xref)
+                if ck not in res.cache:
+                    try:
+                        fdata = doc.xref_stream(xref) or b""
+                    except Exception:
+                        fdata = b""
+                    if depth < 4:
+                        ftxt, fang, falpha, fsize = _text_of_stream(fdata, _Res(doc, xref, res.cache), depth)
+                    else:
+                        ftxt, fang, falpha, fsize = "", 0.0, 1.0, 0.0
+                    res.cache[ck] = (hashlib.sha1(fdata).hexdigest()[:16], ftxt, fang, falpha, fsize)
+                digest, ftxt, fang, falpha, fsize = res.cache[ck]
+                out.units.append(Unit("form", ("form", digest), op.start, op.end, text=ftxt,
+                                      angle=max(ctm_dev, fang), size=fsize, alpha=min(st.alpha, falpha),
+                                      area=0.0, appended=appended(op.start), name=nm, xref=xref,
+                                      target=tgt, label=ftxt or "폼 개체"))
+    return out
+
+
+# --------------------------------------------------------------------------- 후보/엔진
+
+
+@dataclass
+class Candidate:
+    cid: str
+    kind: str
+    title: str
+    detail: str
+    score: float
+    reasons: list
+    pages: list
+    preview_page: int
+    bbox: Optional[tuple] = None  # preview_page 좌표계(pt, 좌상단 원점)
+    default_on: bool = False
+    units: dict = field(default_factory=dict)   # page -> [Unit]
+    annots: dict = field(default_factory=dict)  # page -> [(index, xref)]
+
+
+def _clean_page(doc, page, data: bytes, ranges: list, annots: list):
+    """ranges 구간을 지운 새 콘텐츠로 교체하고 주석을 제거한다."""
+    if ranges:
+        # ranges: (시작, 끝, fb). fb가 None이면 구간 삭제, 정수면 투명(Tr 3) 처리 후 Tr 복원
+        merged = []
+        for s, e, fb in sorted((r for r in ranges if r[2] is None), key=lambda r: r[:2]):
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e, None])
+        for s, e, fb in ranges:
+            if fb is not None and not any(ms <= s and e <= me for ms, me, _ in merged):
+                merged.append([s, e, fb])
+        merged.sort(key=lambda r: r[0])
+        buf, pos = bytearray(), 0
+        for s, e, fb in merged:
+            if s < pos:
+                continue
+            buf += data[pos:s]
+            buf += b"\n" if fb is None else b"3 Tr " + data[s:e] + b" %d Tr\n" % fb
+            pos = e
+        buf += data[pos:]
+        new = doc.get_new_xref()
+        doc.update_object(new, "<<>>")
+        doc.update_stream(new, bytes(buf))
+        page.set_contents(new)
+    for xref in annots:
+        _remove_annot(doc, page, xref)
+
+
+def _remove_annot(doc, page, xref: int):
+    t, v = doc.xref_get_key(page.xref, "Annots")
+    pat = re.compile(r"\b%d\s+0\s+R\b" % xref)
+    if t == "array":
+        doc.xref_set_key(page.xref, "Annots", pat.sub("", v))
+    elif t == "xref":
+        arr = int(v.split()[0])
+        doc.update_object(arr, pat.sub("", doc.xref_object(arr, compressed=True)))
+
+
+def _page_data(doc, page):
+    streams = []
+    for x in page.get_contents():
+        try:
+            streams.append(doc.xref_stream(x) or b"")
+        except Exception:
+            streams.append(b"")
+    bounds, pos = [], 0
+    for s in streams:
+        bounds.append(pos)
+        pos += len(s) + 1
+    return b"\n".join(streams), bounds
+
+
+class WatermarkDoc:
+    def __init__(self, path: str, password: str = ""):
+        self.path = path
+        self.password = password
+        self.doc = pymupdf.open(path)
+        if self.doc.needs_pass and not self.doc.authenticate(password):
+            self.doc.close()
+            raise PermissionError("password")
+        self.candidates: list[Candidate] = []
+        self._base_cache: dict = {}
+
+    @property
+    def page_count(self) -> int:
+        return len(self.doc)
+
+    def close(self):
+        self.doc.close()
+
+    # ------------------------------------------------------------------ 분석
+    def analyze(self, progress: Optional[Callable[[float, str], None]] = None):
+        doc = self.doc
+        total = len(doc)
+        cache: dict = {}
+        groups: dict[tuple, list] = {}
+        annot_groups: dict[tuple, list] = {}
+        for pn in range(total):
+            if progress:
+                progress(pn / max(total, 1) * 0.8, f"{pn + 1}/{total} 페이지 분석 중")
+            page = doc[pn]
+            try:
+                data, bounds = _page_data(doc, page)
+                mb = page.mediabox
+                units = interpret(data, _Res(doc, page.xref, cache), bounds, mb.width * mb.height).units
+            except Exception:
+                units = []
+            for u in units:
+                groups.setdefault(u.key, []).append((pn, u))
+            for idx, (xref, *_r) in enumerate(page.annot_xrefs()):
+                info = self._annot_info(xref)
+                if info:
+                    annot_groups.setdefault(info["key"], []).append((pn, idx, xref, info))
+
+        cands: list[Candidate] = []
+        # 마크드 콘텐츠 후보에 완전히 포함되는 단위는 중복 보고하지 않는다.
+        mc_ranges: dict[int, list] = {}
+        for key, items in groups.items():
+            if key[0] == "mc":
+                for pn, u in items:
+                    mc_ranges.setdefault(pn, []).append((u.start, u.end))
+
+        def inside_mc(pn, u):
+            return u.kind != "mc" and any(s <= u.start and u.end <= e for s, e in mc_ranges.get(pn, ()))
+
+        for key, items in groups.items():
+            items = [(pn, u) for pn, u in items if not inside_mc(pn, u)]
+            if not items:
+                continue
+            c = self._score_units(key, items, total)
+            if c:
+                cands.append(c)
+        for key, items in annot_groups.items():
+            c = self._score_annots(key, items, total)
+            if c:
+                cands.append(c)
+
+        # 이미 다른 후보(워터마크 문구 등)에 통째로 들어 있는 색상 글자 묶음은 중복이라 뺀다
+        def covered(c):
+            for pn, us in c.units.items():
+                spans = [(x.start, x.end) for o in cands if o is not c and o.kind != "ink"
+                         for x in o.units.get(pn, [])]
+                if not all(any(s <= u.start and u.end <= e for s, e in spans) for u in us):
+                    return False
+            return True
+
+        cands = [c for c in cands if c.kind != "ink" or not covered(c)]
+        cands.sort(key=lambda c: (-c.score, c.pages[0]))
+        for i, c in enumerate(cands):
+            c.cid = f"c{i}"
+        for i, c in enumerate(cands):
+            if progress:
+                progress(0.8 + 0.2 * i / max(len(cands), 1), "위치 확인 중")
+            if c.kind != "annot":
+                c.bbox = self._diff_bbox(c)
+            else:
+                c.bbox = self._annot_bbox(c)
+        self.candidates = cands
+        if progress:
+            progress(1.0, "분석 완료")
+        return cands
+
+    def _score_units(self, key, items, total) -> Optional[Candidate]:
+        pages = sorted({pn for pn, _ in items})
+        u0 = items[0][1]
+        kind = u0.kind
+        score, reasons = 0.0, []
+        text = u0.text
+        if kind == "ink":
+            shapes = sum(1 for _, u in items if u.name == "shape")
+            chars = int(sum(u.size for _, u in items))
+            if chars < 5 and (shapes < 3 or not key[2]):  # 일반 색 도형만 있는 묶음은 디자인 요소라 제외
+                return None
+            kind_txt = f"{key[1]} 별색" if key[2] else f"{key[1]}"
+            parts = ([f"글자 약 {chars}자"] if chars else []) + ([f"표·선·표시 {shapes}개"] if shapes else [])
+            note = ("별색(스팟 잉크)으로만 인쇄된 글자와 도형 — 해설·정답 층일 가능성이 큽니다. " if key[2]
+                    else "특정 색으로 칠해진 글자와 도형. ")
+            c = Candidate("", "ink", KIND_LABEL["ink"], f"{kind_txt} · " + " · ".join(parts), 2.0,
+                          [note + "워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
+            for pn, u in items:
+                c.units.setdefault(pn, []).append(u)
+            return c
+        if kind == "mc":
+            score += 3.0 if key[1] == "artifact-watermark" else 0.0
+            if key[1] == "artifact-watermark":
+                reasons.append("워터마크로 표시된 개체(Artifact)")
+            elif KEYWORD_RE.search(key[2]):
+                score += 3.0
+                reasons.append("워터마크 계열 레이어 이름")
+        if text and KEYWORD_RE.search(text) and len(text) <= 160:
+            score += 2.5
+            reasons.append("워터마크 계열 문구 포함")
+        if any(u.angle >= 5 for _, u in items):
+            score += 2.0
+            reasons.append("대각선/기울어진 배치")
+        if any(u.alpha < 0.95 for _, u in items):
+            score += 2.0
+            reasons.append("반투명")
+        col = u0.color
+        if kind == "text" and col:
+            if max(col) - min(col) < 0.05 and 0.5 <= col[0] < 0.97:
+                score += 1.0
+                reasons.append("옅은 회색 글자")
+            elif max(col) - min(col) > 0.5:
+                score += 0.5
+                reasons.append("눈에 띄는 색상")
+        repeated = len(pages) >= 2 and len(pages) / total >= 0.6
+        if repeated and (kind != "text" or len(text) >= 6):
+            score += 2.0 if kind == "form" else 1.5
+            reasons.append(f"{len(pages)}개 페이지에서 반복")
+        if any(u.appended for _, u in items):
+            score += 1.5
+            reasons.append("본문 뒤에 덧붙여진 개체")
+        if kind in ("text", "form") and max(u.size for _, u in items) >= 40:
+            score += 1.0
+            reasons.append("큰 글자")
+        if kind == "image" and max(u.area for _, u in items) >= 0.25:
+            score += 1.0
+            reasons.append("페이지 대부분을 덮음")
+        if kind == "form" and not text:
+            score = min(score, 2.5)  # 글자 없는 배경성 폼(그림자 등)은 추천하지 않는다
+        if score < LIST_THRESHOLD:
+            return None
+        if kind == "image":
+            detail = u0.label
+        elif kind in ("form",):
+            detail = u0.label
+        elif kind == "mc":
+            detail = u0.label
+        else:
+            detail = text if len(text) <= 80 else text[:77] + "…"
+            if not text:
+                detail = "(글꼴 정보가 없어 글자를 읽을 수 없음)"
+        c = Candidate("", kind, KIND_LABEL[kind], detail, round(score, 1), reasons, pages, pages[0],
+                      default_on=score >= DEFAULT_ON)
+        for pn, u in items:
+            c.units.setdefault(pn, []).append(u)
+        return c
+
+    def _annot_info(self, xref: int) -> Optional[dict]:
+        doc = self.doc
+        sub = doc.xref_get_key(xref, "Subtype")[1].lstrip("/")
+        if sub in ("Popup",):
+            return None
+        obj = doc.xref_object(xref, compressed=True)
+        ct, contents = doc.xref_get_key(xref, "Contents")
+        if ct == "null":
+            contents = ""
+        uri = re.search(r"/URI\s*\(([^)]*)\)", obj)
+        uri = uri.group(1) if uri else ""
+        t, rect = doc.xref_get_key(xref, "Rect")
+        nums = [float(x) for x in re.findall(r"-?[\d.]+", rect or "")]
+        label = contents or uri or sub
+        key = ("annot", sub, label, tuple(round(x) for x in nums))
+        return {"key": key, "sub": sub, "label": label, "rect": nums, "uri": uri}
+
+    def _score_annots(self, key, items, total) -> Optional[Candidate]:
+        info = items[0][3]
+        sub = info["sub"]
+        pages = sorted({pn for pn, *_ in items})
+        score, reasons = 0.0, []
+        if sub == "Watermark":
+            score += 4.0
+            reasons.append("워터마크 주석")
+        if KEYWORD_RE.search(info["label"] or ""):
+            score += 2.5
+            reasons.append("워터마크 계열 문구/링크")
+        if sub in ("Stamp", "FreeText"):
+            score += 1.0
+            reasons.append("스탬프/텍스트 주석")
+        if len(pages) >= 2 and len(pages) / total >= 0.6:
+            score += 1.5
+            reasons.append(f"{len(pages)}개 페이지에서 반복")
+        if score < LIST_THRESHOLD:
+            return None
+        detail = f"{sub}: {info['label']}"
+        c = Candidate("", "annot", KIND_LABEL["annot"], detail[:90], round(score, 1), reasons, pages, pages[0],
+                      default_on=score >= DEFAULT_ON)
+        for pn, idx, xref, _ in items:
+            c.annots.setdefault(pn, []).append((idx, xref))
+        return c
+
+    def _annot_bbox(self, c: Candidate):
+        try:
+            page = self.doc[c.preview_page]
+            xref = c.annots[c.preview_page][0][1]
+            t, v = self.doc.xref_get_key(xref, "Rect")
+            r = pymupdf.Rect(*[float(x) for x in re.findall(r"-?[\d.]+", v)][:4])
+            r = (r * page.transformation_matrix).normalize()
+            return (r.x0, r.y0, r.x1, r.y1)
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------ 렌더링 / 위치 확인
+    def _removal_doc_page(self, pn: int, cands: list[Candidate]):
+        """pn 페이지만 복사한 임시 문서에서 cands를 지운 뒤 (tmp, page)를 돌려준다."""
+        tmp = pymupdf.open()
+        tmp.insert_pdf(self.doc, from_page=pn, to_page=pn)
+        page = tmp[0]
+        data, _ = _page_data(tmp, page)
+        ranges = [(u.start, u.end, u.fb) for c in cands for u in c.units.get(pn, [])]
+        xrefs = page.annot_xrefs()
+        annots = []
+        for c in cands:
+            for idx, _x in c.annots.get(pn, []):
+                if idx < len(xrefs):
+                    annots.append(xrefs[idx][0])
+        _clean_page(tmp, page, data, ranges, annots)
+        return tmp, page
+
+    def render(self, pn: int, zoom: float, remove: Optional[list[Candidate]] = None) -> Image.Image:
+        remove = [c for c in (remove or []) if pn in c.units or pn in c.annots]
+        mat = pymupdf.Matrix(zoom, zoom)
+        if remove:
+            tmp, page = self._removal_doc_page(pn, remove)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            tmp.close()
+        else:
+            pix = self.doc[pn].get_pixmap(matrix=mat, alpha=False)
+        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+    def _diff_bbox(self, c: Candidate):
+        pn, z = c.preview_page, 0.6
+        try:
+            if pn not in self._base_cache:
+                self._base_cache[pn] = self.render(pn, z)
+            after = self.render(pn, z, [c])
+            diff = ImageChops.difference(self._base_cache[pn], after).convert("L").point(
+                lambda v: 255 if v > 2 else 0)
+            b = diff.getbbox()
+            return tuple(x / z for x in b) if b else None
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------ 저장
+    def save(self, selected: list[Candidate], out_path: str,
+             progress: Optional[Callable[[float, str], None]] = None):
+        doc = pymupdf.open(self.path)
+        if doc.needs_pass:
+            doc.authenticate(self.password)
+        pages = sorted({pn for c in selected for pn in list(c.units) + list(c.annots)})
+        removed_targets: dict[tuple, set] = {}
+        for i, pn in enumerate(pages):
+            if progress:
+                progress(i / max(len(pages), 1) * 0.9, f"{pn + 1} 페이지 처리 중")
+            page = doc[pn]
+            data, _ = _page_data(doc, page)
+            ranges, annots = [], []
+            xrefs = [a[0] for a in page.annot_xrefs()]
+            for c in selected:
+                for u in c.units.get(pn, []):
+                    ranges.append((u.start, u.end, u.fb))
+                    if u.kind in ("image", "form") and u.target:
+                        removed_targets.setdefault(u.target, set()).add(u.xref)
+                for idx, _x in c.annots.get(pn, []):
+                    if idx < len(xrefs):
+                        annots.append(xrefs[idx])
+            _clean_page(doc, page, data, ranges, annots)
+        self._drop_unused_xobjects(doc, removed_targets)
+        if progress:
+            progress(0.95, "파일 저장 중")
+        doc.save(out_path, garbage=3, deflate=True)
+        doc.close()
+        if progress:
+            progress(1.0, "저장 완료")
+
+    def _drop_unused_xobjects(self, doc, targets: dict):
+        """지워진 개체가 더 이상 어느 페이지에서도 쓰이지 않으면 리소스 항목도 지운다."""
+        if not targets:
+            return
+        used = set()
+        cache: dict = {}
+        for pn in range(len(doc)):
+            page = doc[pn]
+            data, _ = _page_data(doc, page)
+            res = _Res(doc, page.xref, cache)
+            for m in re.finditer(rb"/([^\s/<>\[\]()]+)\s+Do\b", data):
+                xo = res.xobject(_unhash(m.group(1).decode("latin-1")))
+                if xo:
+                    used.add(xo[0])
+        for (xref, path), xrefs in targets.items():
+            if xrefs & used:
+                continue
+            try:
+                doc.xref_set_key(xref, path, "null")
+            except Exception:
+                pass

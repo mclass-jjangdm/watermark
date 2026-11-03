@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+app.ico
+
+# 테스트에 쓴 문서(저작물)와 그 결과물
+tests/*.pdf
+tests/*.png
+!tests/make_synthetic.py
+*.lnk
