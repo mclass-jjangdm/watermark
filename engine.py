@@ -31,6 +31,7 @@ KIND_LABEL = {
     "mc": "레이어/표식",
     "annot": "주석",
     "ink": "색상 요소",
+    "line": "머리글·바닥글 선",
 }
 
 # --------------------------------------------------------------------------- 토크나이저
@@ -573,16 +574,16 @@ def _hue_name(rgb) -> Optional[str]:
 
 
 class _St:
-    __slots__ = ("ctm", "fill", "alpha", "font", "size", "cs", "tr", "stroke", "scs")
+    __slots__ = ("ctm", "fill", "alpha", "font", "size", "cs", "tr", "stroke", "scs", "lw")
 
     def __init__(self):
         self.ctm, self.fill, self.alpha, self.font, self.size = _ID, None, 1.0, None, 0.0
-        self.cs, self.tr, self.stroke, self.scs = None, 0, None, None
+        self.cs, self.tr, self.stroke, self.scs, self.lw = None, 0, None, None, 1.0
 
     def copy(self):
         s = _St()
         s.ctm, s.fill, s.alpha, s.font, s.size = self.ctm, self.fill, self.alpha, self.font, self.size
-        s.cs, s.tr, s.stroke, s.scs = self.cs, self.tr, self.stroke, self.scs
+        s.cs, s.tr, s.stroke, s.scs, s.lw = self.cs, self.tr, self.stroke, self.scs, self.lw
         return s
 
 
@@ -649,6 +650,7 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
     cur = None  # 현재 BT의 누적 상태
     last_ink, last_ink_tr = None, 0
     path_start, clip_pending = None, False
+    path_pts, path_cx, path_rect = [], False, None
     last_stream_start = boundaries[-1] if boundaries and len(boundaries) > 1 else None
 
     def appended(pos: int) -> bool:
@@ -703,9 +705,21 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
             rgb = res.tint_to_rgb(st.scs, v) if st.scs else _comps_to_rgb(v)
             if rgb is not None:
                 st.stroke = tuple(min(1.0, max(0.0, x)) for x in rgb)
+        elif n == "w":
+            v = _nums(op)
+            if v:
+                st.lw = abs(v[0])
         elif n in ("m", "l", "c", "v", "y", "re", "h"):
             if path_start is None:
-                path_start = op.start
+                path_start, path_pts, path_cx, path_rect = op.start, [], False, None
+            v = _nums(op)
+            c_ = st.ctm
+            if n in ("m", "l") and len(v) == 2:
+                path_pts.append((c_[0] * v[0] + c_[2] * v[1] + c_[4], c_[1] * v[0] + c_[3] * v[1] + c_[5]))
+            elif n == "re" and len(v) == 4 and path_rect is None:
+                path_rect = v
+            elif n != "h":
+                path_cx = True
         elif n in ("W", "W*"):
             clip_pending = True
         elif n in ("S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n"):
@@ -719,6 +733,28 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                     spot = bool(scs and res.is_spot(scs))
                     out.units.append(Unit("ink", ("ink", hue, spot), path_start, op.end, name="shape",
                                           color=col, appended=appended(path_start)))
+            if path_start is not None and not clip_pending and n != "n" and bounds and bounds[2] > bounds[0] \
+                    and bounds[3] > bounds[1]:
+                # 머리글/바닥글 자리의 얇고 긴 가로줄(선을 긋거나 아주 얇은 사각형을 채운 것)
+                pw, ph = bounds[2] - bounds[0], bounds[3] - bounds[1]
+                c_ = st.ctm
+                line_y = length = None
+                if n in ("S", "s") and not path_cx and path_rect is None and len(path_pts) == 2:
+                    (x0_, y0_), (x1_, y1_) = path_pts
+                    thick = st.lw * math.hypot(c_[0], c_[1])
+                    if abs(y1_ - y0_) <= 1.0 and thick <= 2.0:
+                        line_y, length = (y0_ + y1_) / 2, abs(x1_ - x0_)
+                elif n in ("f", "F", "f*") and not path_cx and not path_pts and path_rect is not None \
+                        and abs(c_[1]) < 1e-6 and abs(c_[2]) < 1e-6:
+                    rx, ry_, rw, rh = path_rect
+                    if abs(rh * c_[3]) <= 1.5:
+                        line_y, length = c_[3] * (ry_ + rh / 2) + c_[5], abs(rw * c_[0])
+                if line_y is not None and length >= 0.4 * pw:
+                    rel = (line_y - bounds[1]) / ph
+                    if rel < 0.12 or rel > 0.88:
+                        out.units.append(Unit("line", ("line", "위쪽" if rel > 0.5 else "아래쪽"), path_start,
+                                              op.end, size=length / pw, ry=rel, color=st.stroke or st.fill,
+                                              appended=appended(path_start)))
             path_start, clip_pending = None, False
         elif n == "Tr":
             v = _nums(op)
@@ -1084,6 +1120,15 @@ class WatermarkDoc:
         kind = u0.kind
         score, reasons = 0.0, []
         text = u0.text
+        if kind == "line":
+            avg = sum(u.size for _, u in items) / len(items)
+            c = Candidate("", "line", KIND_LABEL["line"],
+                          f"{key[1]} 가로줄 · 폭 약 {avg * 100:.0f}% · {len(items)}개", 2.5,
+                          ["머리글/바닥글 자리의 얇고 긴 가로줄. 본문 구분선일 수 있으니 미리보기로 확인하세요"],
+                          pages, pages[0])
+            for pn, u in items:
+                c.units.setdefault(pn, []).append(u)
+            return c
         if kind == "ink":
             shapes = sum(1 for _, u in items if u.name == "shape")
             chars = int(sum(u.size for _, u in items))
