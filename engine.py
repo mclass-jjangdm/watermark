@@ -19,7 +19,9 @@ KEYWORD_RE = re.compile(
     r"|proprietary|워터마크|대외비|견본|샘플|기밀|사본|시험판|평가판|초안|www\.|https?://",
     re.I,
 )
-LIST_THRESHOLD = 2.0      # 이 점수 이상이면 후보 목록에 표시
+_ID_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-./]{9,}")
+_COPYRIGHT_RE = re.compile(r"©|\(c\)|copyright|all rights reserved", re.I)
+LIST_THRESHOLD = 2.0     # 이 점수 이상이면 후보 목록에 표시
 DEFAULT_ON = 3.0          # 이 점수 이상이면 기본 선택
 
 KIND_LABEL = {
@@ -523,6 +525,8 @@ class Unit:
     label: str = ""
     target: Optional[tuple] = None
     fb: Optional[int] = None  # None이면 구간 삭제, 정수면 해당 Tr(렌더 모드)로 되돌리는 '투명 처리'
+    path: tuple = ()          # 페이지에서 이 개체가 든 폼 XObject까지의 이름 경로 (빈 튜플이면 페이지 본문)
+    ry: Optional[float] = None  # 글자 위치의 세로 상대값(0=아래, 1=위)
 
 
 # CMYK 모서리 색(대략적인 SWOP 인쇄색) 사이를 보간해서 RGB로 바꾼다.
@@ -609,11 +613,35 @@ class _Result:
     units: list = field(default_factory=list)
 
 
+def _floats(text: str) -> list:
+    return [float(x) for x in re.findall(r"-?\d*\.?\d+", text or "")]
+
+
+def _form_area(doc, xref: int, ctm, page_area: float):
+    """폼 BBox를 현재 좌표계로 옮겼을 때 페이지에서 차지하는 비율과 (폼 Matrix 적용한) ctm."""
+    t, v = doc.xref_get_key(xref, "Matrix")
+    mat = _floats(v) if t != "null" else []
+    ctm_f = _mul(tuple(mat), ctm) if len(mat) == 6 else ctm
+    t, v = doc.xref_get_key(xref, "BBox")
+    bb = _floats(v) if t != "null" else []
+    if len(bb) != 4 or not page_area:
+        return 0.0, ctm_f
+    xs, ys = [], []
+    for x, y in ((bb[0], bb[1]), (bb[0], bb[3]), (bb[2], bb[1]), (bb[2], bb[3])):
+        xs.append(ctm_f[0] * x + ctm_f[2] * y + ctm_f[4])
+        ys.append(ctm_f[1] * x + ctm_f[3] * y + ctm_f[5])
+    return (max(xs) - min(xs)) * (max(ys) - min(ys)) / page_area, ctm_f
+
+
 def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: float,
-              depth: int = 0) -> _Result:
+              depth: int = 0, flatten: bool = False, path: tuple = (), ctm0=_ID, alpha0: float = 1.0,
+              bounds: Optional[tuple] = None) -> _Result:
+    """flatten=True면 페이지 크기에 가까운 폼(페이지를 통째로 감싼 폼)은 안쪽까지 풀어서 개별 개체로 본다."""
     doc = res.doc
     out = _Result()
+    nested: set = set()
     st = _St()
+    st.ctm, st.alpha = ctm0, alpha0
     stack: list[_St] = []
     mc: list[Optional[tuple]] = []
     bt = None
@@ -698,6 +726,9 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                 st.tr = int(v[0])
         elif n in ("Td", "TD", "T*"):
             last_ink = None
+            v = _nums(op)
+            if n != "T*" and len(v) == 2:
+                tm = _mul((1.0, 0.0, 0.0, 1.0, v[0], v[1]), tm)
         elif n == "Tf":
             if op.args and op.args[0].t == "name":
                 st.font = op.args[0].v
@@ -751,6 +782,8 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                 total = _mul(tm, st.ctm)
                 cur["angle"] = _axis_deviation(total)
                 cur["size"] = st.size * math.hypot(total[2], total[3])
+                if bounds and bounds[3] > bounds[1]:
+                    cur["ry"] = (total[5] - bounds[1]) / (bounds[3] - bounds[1])
         elif n == "ET":
             last_ink = None
             if cur is not None and cur["raw"]:
@@ -764,7 +797,8 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                 if key:
                     out.units.append(
                         Unit("text", key, bt, op.end, text=txt, angle=cur["angle"] or 0.0,
-                             size=cur["size"], color=st.fill, alpha=st.alpha, appended=appended(bt))
+                             size=cur["size"], color=st.fill, alpha=st.alpha, appended=appended(bt),
+                             ry=cur.get("ry"))
                     )
             bt = cur = None
         elif n in ("BDC", "BMC"):
@@ -805,6 +839,17 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                                       name=nm, xref=xref, target=tgt,
                                       label=f"이미지 {g('Width')}×{g('Height')}px"))
             elif sub == "Form":
+                ratio, ctm_f = _form_area(doc, xref, st.ctm, page_area)
+                if flatten and depth < 4 and ratio >= 0.6:  # 페이지를 감싼 폼: 안쪽 개체를 직접 본다
+                    try:
+                        fdata = doc.xref_stream(xref) or b""
+                    except Exception:
+                        fdata = b""
+                    sub_units = interpret(fdata, _Res(doc, xref, res.cache), None, page_area, depth + 1, True,
+                                          path + (nm,), ctm_f, st.alpha, bounds).units
+                    out.units.extend(sub_units)
+                    nested.update(id(u) for u in sub_units)
+                    continue
                 ck = ("form-data", xref)
                 if ck not in res.cache:
                     try:
@@ -819,8 +864,11 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                 digest, ftxt, fang, falpha, fsize = res.cache[ck]
                 out.units.append(Unit("form", ("form", digest), op.start, op.end, text=ftxt,
                                       angle=max(ctm_dev, fang), size=fsize, alpha=min(st.alpha, falpha),
-                                      area=0.0, appended=appended(op.start), name=nm, xref=xref,
+                                      area=ratio, appended=appended(op.start), name=nm, xref=xref,
                                       target=tgt, label=ftxt or "폼 개체"))
+    for u in out.units:
+        if id(u) not in nested:
+            u.path = path
     return out
 
 
@@ -843,34 +891,76 @@ class Candidate:
     annots: dict = field(default_factory=dict)  # page -> [(index, xref)]
 
 
-def _clean_page(doc, page, data: bytes, ranges: list, annots: list):
-    """ranges 구간을 지운 새 콘텐츠로 교체하고 주석을 제거한다."""
-    if ranges:
-        # ranges: (시작, 끝, fb). fb가 None이면 구간 삭제, 정수면 투명(Tr 3) 처리 후 Tr 복원
-        merged = []
-        for s, e, fb in sorted((r for r in ranges if r[2] is None), key=lambda r: r[:2]):
-            if merged and s <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], e)
-            else:
-                merged.append([s, e, None])
-        for s, e, fb in ranges:
-            if fb is not None and not any(ms <= s and e <= me for ms, me, _ in merged):
-                merged.append([s, e, fb])
-        merged.sort(key=lambda r: r[0])
-        buf, pos = bytearray(), 0
-        for s, e, fb in merged:
-            if s < pos:
-                continue
-            buf += data[pos:s]
-            buf += b"\n" if fb is None else b"3 Tr " + data[s:e] + b" %d Tr\n" % fb
-            pos = e
-        buf += data[pos:]
-        new = doc.get_new_xref()
-        doc.update_object(new, "<<>>")
-        doc.update_stream(new, bytes(buf))
-        page.set_contents(new)
+def _cut(data: bytes, ranges) -> bytes:
+    """ranges: (시작, 끝, fb). fb가 None이면 구간 삭제, 정수면 투명(Tr 3) 처리 후 Tr 복원."""
+    merged = []
+    for s, e, fb in sorted((r for r in ranges if r[2] is None), key=lambda r: r[:2]):
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e, None])
+    for s, e, fb in ranges:
+        if fb is not None and not any(ms <= s and e <= me for ms, me, _ in merged):
+            merged.append([s, e, fb])
+    merged.sort(key=lambda r: r[0])
+    buf, pos = bytearray(), 0
+    for s, e, fb in merged:
+        if s < pos:
+            continue
+        buf += data[pos:s]
+        buf += b"\n" if fb is None else b"3 Tr " + data[s:e] + b" %d Tr\n" % fb
+        pos = e
+    buf += data[pos:]
+    return bytes(buf)
+
+
+def _resolve_form(doc, page, path: tuple, cache: dict) -> Optional[int]:
+    """페이지에서 이름 경로를 따라 내려가 폼 XObject의 xref를 찾는다."""
+    res, xref = _Res(doc, page.xref, cache), None
+    for nm in path:
+        xo = res.xobject(nm)
+        if not xo or xo[1] != "Form":
+            return None
+        xref = xo[0]
+        res = _Res(doc, xref, cache)
+    return xref
+
+
+def _clean_page(doc, page, units: list, annots: list, done_forms: set):
+    """units가 가리키는 구간을 지운 콘텐츠로 바꾸고(페이지 본문·폼 스트림 모두) 주석을 제거한다.
+
+    done_forms: 이미 고친 폼 xref. 여러 페이지가 같은 폼을 쓰면 한 번만 고쳐야 오프셋이 어긋나지 않는다.
+    """
+    by_path: dict[tuple, set] = {}
+    for u in units:
+        by_path.setdefault(u.path, set()).add((u.start, u.end, u.fb))
+    cache: dict = {}
+    for path, rngs in by_path.items():
+        if not path:
+            data, _ = _page_data(doc, page)
+            new = doc.get_new_xref()
+            doc.update_object(new, "<<>>")
+            doc.update_stream(new, _cut(data, rngs))
+            page.set_contents(new)
+            continue
+        xr = _resolve_form(doc, page, path, cache)
+        if xr is None or xr in done_forms:
+            continue
+        doc.update_stream(xr, _cut(doc.xref_stream(xr) or b"", rngs))
+        done_forms.add(xr)
     for xref in annots:
         _remove_annot(doc, page, xref)
+
+
+def _page_bounds(doc, page) -> tuple:
+    """CropBox(없으면 MediaBox)를 PDF 좌표(아래가 0)로."""
+    for key in ("CropBox", "MediaBox"):
+        t, v = doc.xref_get_key(page.xref, key)
+        f = _floats(v) if t != "null" else []
+        if len(f) == 4:
+            return (min(f[0], f[2]), min(f[1], f[3]), max(f[0], f[2]), max(f[1], f[3]))
+    mb = page.mediabox
+    return (mb.x0, mb.y0, mb.x1, mb.y1)
 
 
 def _remove_annot(doc, page, xref: int):
@@ -928,8 +1018,9 @@ class WatermarkDoc:
             page = doc[pn]
             try:
                 data, bounds = _page_data(doc, page)
-                mb = page.mediabox
-                units = interpret(data, _Res(doc, page.xref, cache), bounds, mb.width * mb.height).units
+                pb = _page_bounds(doc, page)
+                units = interpret(data, _Res(doc, page.xref, cache), bounds, (pb[2] - pb[0]) * (pb[3] - pb[1]),
+                                  flatten=True, bounds=pb).units
             except Exception:
                 units = []
             for u in units:
@@ -941,14 +1032,14 @@ class WatermarkDoc:
 
         cands: list[Candidate] = []
         # 마크드 콘텐츠 후보에 완전히 포함되는 단위는 중복 보고하지 않는다.
-        mc_ranges: dict[int, list] = {}
+        mc_ranges: dict[tuple, list] = {}
         for key, items in groups.items():
             if key[0] == "mc":
                 for pn, u in items:
-                    mc_ranges.setdefault(pn, []).append((u.start, u.end))
+                    mc_ranges.setdefault((pn, u.path), []).append((u.start, u.end))
 
         def inside_mc(pn, u):
-            return u.kind != "mc" and any(s <= u.start and u.end <= e for s, e in mc_ranges.get(pn, ()))
+            return u.kind != "mc" and any(s <= u.start and u.end <= e for s, e in mc_ranges.get((pn, u.path), ()))
 
         for key, items in groups.items():
             items = [(pn, u) for pn, u in items if not inside_mc(pn, u)]
@@ -965,9 +1056,9 @@ class WatermarkDoc:
         # 이미 다른 후보(워터마크 문구 등)에 통째로 들어 있는 색상 글자 묶음은 중복이라 뺀다
         def covered(c):
             for pn, us in c.units.items():
-                spans = [(x.start, x.end) for o in cands if o is not c and o.kind != "ink"
+                spans = [(x.path, x.start, x.end) for o in cands if o is not c and o.kind != "ink"
                          for x in o.units.get(pn, [])]
-                if not all(any(s <= u.start and u.end <= e for s, e in spans) for u in us):
+                if not all(any(p == u.path and s <= u.start and u.end <= e for p, s, e in spans) for u in us):
                     return False
             return True
 
@@ -1020,9 +1111,24 @@ class WatermarkDoc:
         if any(u.angle >= 5 for _, u in items):
             score += 2.0
             reasons.append("대각선/기울어진 배치")
-        if any(u.alpha < 0.95 for _, u in items):
+        min_alpha = min(u.alpha for _, u in items)
+        if min_alpha <= 0.15:
+            score += 3.5
+            reasons.append(f"거의 보이지 않을 만큼 옅음(불투명도 {min_alpha * 100:.0f}%)")
+        elif min_alpha < 0.95:
             score += 2.0
             reasons.append("반투명")
+        if kind == "text" and text and len(text) <= 120:
+            edge = any(u.ry is not None and (u.ry < 0.08 or u.ry > 0.92) and 0 < u.size <= 10
+                       for _, u in items)
+            one_token = not re.search(r"\s", text.strip())
+            if edge and one_token and _ID_CODE_RE.fullmatch(text.strip()) \
+                    and re.search(r"\d", text) and re.search(r"[A-Za-z]", text):
+                score += 3.0
+                reasons.append("페이지 가장자리의 작은 식별 코드(문서 추적용일 가능성)")
+            elif edge and _COPYRIGHT_RE.search(text):
+                score += 3.0
+                reasons.append("페이지 가장자리의 저작권 표기")
         col = u0.color
         if kind == "text" and col:
             if max(col) - min(col) < 0.05 and 0.5 <= col[0] < 0.97:
@@ -1124,21 +1230,21 @@ class WatermarkDoc:
         tmp = pymupdf.open()
         tmp.insert_pdf(self.doc, from_page=pn, to_page=pn)
         page = tmp[0]
-        data, _ = _page_data(tmp, page)
-        ranges = [(u.start, u.end, u.fb) for c in cands for u in c.units.get(pn, [])]
+        units = [u for c in cands for u in c.units.get(pn, [])]
         xrefs = page.annot_xrefs()
         annots = []
         for c in cands:
             for idx, _x in c.annots.get(pn, []):
                 if idx < len(xrefs):
                     annots.append(xrefs[idx][0])
-        _clean_page(tmp, page, data, ranges, annots)
+        _clean_page(tmp, page, units, annots, set())
         return tmp, page
 
-    def render(self, pn: int, zoom: float, remove: Optional[list[Candidate]] = None) -> Image.Image:
+    def render(self, pn: int, zoom: float, remove: Optional[list[Candidate]] = None,
+               via_tmp: bool = False) -> Image.Image:
         remove = [c for c in (remove or []) if pn in c.units or pn in c.annots]
         mat = pymupdf.Matrix(zoom, zoom)
-        if remove:
+        if remove or via_tmp:
             tmp, page = self._removal_doc_page(pn, remove)
             pix = page.get_pixmap(matrix=mat, alpha=False)
             tmp.close()
@@ -1149,8 +1255,8 @@ class WatermarkDoc:
     def _diff_bbox(self, c: Candidate):
         pn, z = c.preview_page, 0.6
         try:
-            if pn not in self._base_cache:
-                self._base_cache[pn] = self.render(pn, z)
+            if pn not in self._base_cache:  # 같은 임시 문서 경로로 그려야 렌더링 오차가 차이로 잡히지 않는다
+                self._base_cache[pn] = self.render(pn, z, via_tmp=True)
             after = self.render(pn, z, [c])
             diff = ImageChops.difference(self._base_cache[pn], after).convert("L").point(
                 lambda v: 255 if v > 2 else 0)
@@ -1167,22 +1273,22 @@ class WatermarkDoc:
             doc.authenticate(self.password)
         pages = sorted({pn for c in selected for pn in list(c.units) + list(c.annots)})
         removed_targets: dict[tuple, set] = {}
+        done_forms: set = set()
         for i, pn in enumerate(pages):
             if progress:
                 progress(i / max(len(pages), 1) * 0.9, f"{pn + 1} 페이지 처리 중")
             page = doc[pn]
-            data, _ = _page_data(doc, page)
-            ranges, annots = [], []
+            units, annots = [], []
             xrefs = [a[0] for a in page.annot_xrefs()]
             for c in selected:
                 for u in c.units.get(pn, []):
-                    ranges.append((u.start, u.end, u.fb))
+                    units.append(u)
                     if u.kind in ("image", "form") and u.target:
                         removed_targets.setdefault(u.target, set()).add(u.xref)
                 for idx, _x in c.annots.get(pn, []):
                     if idx < len(xrefs):
                         annots.append(xrefs[idx])
-            _clean_page(doc, page, data, ranges, annots)
+            _clean_page(doc, page, units, annots, done_forms)
         self._drop_unused_xobjects(doc, removed_targets)
         if progress:
             progress(0.95, "파일 저장 중")
@@ -1197,14 +1303,21 @@ class WatermarkDoc:
             return
         used = set()
         cache: dict = {}
+
+        def scan(data: bytes, res: _Res, depth: int):
+            for m in re.finditer(rb"/([^\s/<>\[\]()]+)\s+Do\b", data):
+                xo = res.xobject(_unhash(m.group(1).decode("latin-1")))
+                if not xo:
+                    continue
+                first = xo[0] not in used
+                used.add(xo[0])
+                if xo[1] == "Form" and first and depth < 6:  # 폼 안쪽에서 쓰는 개체도 사용 중으로 본다
+                    scan(doc.xref_stream(xo[0]) or b"", _Res(doc, xo[0], cache), depth + 1)
+
         for pn in range(len(doc)):
             page = doc[pn]
             data, _ = _page_data(doc, page)
-            res = _Res(doc, page.xref, cache)
-            for m in re.finditer(rb"/([^\s/<>\[\]()]+)\s+Do\b", data):
-                xo = res.xobject(_unhash(m.group(1).decode("latin-1")))
-                if xo:
-                    used.add(xo[0])
+            scan(data, _Res(doc, page.xref, cache), 0)
         for (xref, path), xrefs in targets.items():
             if xrefs & used:
                 continue
