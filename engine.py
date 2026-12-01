@@ -20,7 +20,7 @@ KEYWORD_RE = re.compile(
     re.I,
 )
 _ID_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-./]{9,}")
-_COPYRIGHT_RE = re.compile(r"©|\(c\)|copyright|all rights reserved", re.I)
+_COPYRIGHT_RE = re.compile(r"©|\(c\)|copyright|all rights reserved|저작권|무단\s*(전재|복제|복사)", re.I)
 LIST_THRESHOLD = 2.0     # 이 점수 이상이면 후보 목록에 표시
 DEFAULT_ON = 3.0          # 이 점수 이상이면 기본 선택
 
@@ -348,8 +348,23 @@ class _FontDec:
                 out.append(self.map.get(int.from_bytes(raw[i : i + L], "big"), ""))
             return "".join(out)
         if self.type0:
-            return None
+            return self._unicode_coded(raw)
         return raw.decode("cp1252", "replace")
+
+    @staticmethod
+    def _unicode_coded(raw: bytes) -> Optional[str]:
+        """ToUnicode가 없는 Identity-H 글꼴 중 코드가 곧 유니코드인 경우(한글 등)만 읽는다. 아니면 None."""
+        if len(raw) < 2 or len(raw) % 2:
+            return None
+        txt = raw.decode("utf-16-be", "replace")
+
+        def ok(ch):
+            o = ord(ch)
+            return 0x20 <= o <= 0x7E or 0xAC00 <= o <= 0xD7A3 or 0x3131 <= o <= 0x318E or 0x4E00 <= o <= 0x9FFF                 or 0x3000 <= o <= 0x303F or 0xFF00 <= o <= 0xFFEF
+        wide = sum(1 for ch in txt if ord(ch) >= 0x3000)
+        if wide and sum(1 for ch in txt if ok(ch)) >= 0.9 * len(txt):
+            return txt
+        return None
 
 
 class _Res:
@@ -597,16 +612,18 @@ def _axis_deviation(m) -> float:
     return min(r, 90 - r)
 
 
-def _text_of_stream(data: bytes, res: _Res, depth: int = 0) -> tuple[str, float, float, float]:
-    """폼 XObject 안쪽 텍스트와 대표 각도/투명도/글자크기."""
-    texts, ang, alpha, size = [], 0.0, 1.0, 0.0
+def _text_of_stream(data: bytes, res: _Res, depth: int = 0) -> tuple[str, float, float, float, str]:
+    """폼 XObject 안쪽 텍스트와 대표 각도/투명도/글자크기, 글자 내용 서명(글꼴 해독 실패 시에도 같은 글자면 같음)."""
+    texts, ang, alpha, size, sig = [], 0.0, 1.0, 0.0, []
     for u in interpret(data, res, None, page_area=1.0, depth=depth + 1).units:
+        if u.kind == "text" and u.key[0] in ("text", "text-raw"):
+            sig.append(str(u.key[1]))
         if u.kind in ("text", "form") and u.text:
             texts.append(u.text)
             ang = max(ang, u.angle)
             alpha = min(alpha, u.alpha)
             size = max(size, u.size)
-    return " ".join(texts), ang, alpha, size
+    return " ".join(texts), ang, alpha, size, "".join(sig)
 
 
 @dataclass
@@ -893,12 +910,21 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                     except Exception:
                         fdata = b""
                     if depth < 4:
-                        ftxt, fang, falpha, fsize = _text_of_stream(fdata, _Res(doc, xref, res.cache), depth)
+                        ftxt, fang, falpha, fsize, fsig = _text_of_stream(fdata, _Res(doc, xref, res.cache), depth)
                     else:
-                        ftxt, fang, falpha, fsize = "", 0.0, 1.0, 0.0
-                    res.cache[ck] = (hashlib.sha1(fdata).hexdigest()[:16], ftxt, fang, falpha, fsize)
+                        ftxt, fang, falpha, fsize, fsig = "", 0.0, 1.0, 0.0, ""
+                    digest = hashlib.sha1(fdata).hexdigest()[:16]
+                    if fsig and len(fsig) % 4 == 0:  # 2바이트 글꼴: 공백 글리프(0020)와 자간 조정의 차이는 무시한다
+                        fsig = "".join(c for c in (fsig[i:i + 4] for i in range(0, len(fsig), 4)) if c != "0020")
+                    if fsig:  # 글자가 든 폼은 스트림 해시 대신 글자 서명으로 묶는다(구간마다 해시가 달라져도 같은 문구)
+                        digest = "t" + hashlib.sha1(fsig.encode("utf-8", "ignore")).hexdigest()[:15]
+                    res.cache[ck] = (digest, ftxt, fang, falpha, fsize)
                 digest, ftxt, fang, falpha, fsize = res.cache[ck]
-                out.units.append(Unit("form", ("form", digest), op.start, op.end, text=ftxt,
+                fkey = ("form", digest)
+                fry = None
+                if bounds and bounds[3] > bounds[1]:
+                    fry = (ctm_f[5] - bounds[1]) / (bounds[3] - bounds[1])
+                out.units.append(Unit("form", fkey, op.start, op.end, text=ftxt, ry=fry,
                                       angle=max(ctm_dev, fang), size=fsize, alpha=min(st.alpha, falpha),
                                       area=ratio, appended=appended(op.start), name=nm, xref=xref,
                                       target=tgt, label=ftxt or "폼 개체"))
@@ -1163,7 +1189,7 @@ class WatermarkDoc:
         elif min_alpha < 0.95:
             score += 2.0
             reasons.append("반투명")
-        if kind == "text" and text and len(text) <= 120:
+        if kind in ("text", "form") and text and len(text) <= 120:
             edge = any(u.ry is not None and (u.ry < 0.08 or u.ry > 0.92) and 0 < u.size <= 10
                        for _, u in items)
             one_token = not re.search(r"\s", text.strip())
