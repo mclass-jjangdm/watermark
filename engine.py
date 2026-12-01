@@ -543,6 +543,7 @@ class Unit:
     fb: Optional[int] = None  # None이면 구간 삭제, 정수면 해당 Tr(렌더 모드)로 되돌리는 '투명 처리'
     path: tuple = ()          # 페이지에서 이 개체가 든 폼 XObject까지의 이름 경로 (빈 튜플이면 페이지 본문)
     ry: Optional[float] = None  # 글자 위치의 세로 상대값(0=아래, 1=위)
+    rx: Optional[float] = None  # 가로 상대값(0=왼쪽, 1=오른쪽)
 
 
 # CMYK 모서리 색(대략적인 SWOP 인쇄색) 사이를 보간해서 RGB로 바꾼다.
@@ -748,8 +749,21 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                     hue, scs = res.hue_of(st.stroke, st.scs), st.scs
                 if hue:
                     spot = bool(scs and res.is_spot(scs))
+                    sx = sy = None
+                    if bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                        c_ = st.ctm
+                        if path_rect is not None:
+                            qx, qy = path_rect[0] + path_rect[2] / 2, path_rect[1] + path_rect[3] / 2
+                            px, py = c_[0] * qx + c_[2] * qy + c_[4], c_[1] * qx + c_[3] * qy + c_[5]
+                        elif path_pts:
+                            px, py = path_pts[0]
+                        else:
+                            px = py = None
+                        if px is not None:
+                            sx = (px - bounds[0]) / (bounds[2] - bounds[0])
+                            sy = (py - bounds[1]) / (bounds[3] - bounds[1])
                     out.units.append(Unit("ink", ("ink", hue, spot), path_start, op.end, name="shape",
-                                          color=col, appended=appended(path_start)))
+                                          color=col, appended=appended(path_start), rx=sx, ry=sy))
             if path_start is not None and not clip_pending and n != "n" and bounds and bounds[2] > bounds[0] \
                     and bounds[3] > bounds[1]:
                 # 머리글/바닥글 자리의 얇고 긴 가로줄(선을 긋거나 아주 얇은 사각형을 채운 것)
@@ -823,8 +837,13 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
             if hue and st.tr != 3:
                 chars = len("".join(shown).replace(" ", ""))
                 spot = bool(st.cs and res.is_spot(st.cs))
+                tx = ty = None
+                if bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                    tt = _mul(tm, st.ctm)
+                    tx = (tt[4] - bounds[0]) / (bounds[2] - bounds[0])
+                    ty = (tt[5] - bounds[1]) / (bounds[3] - bounds[1])
                 u = Unit("ink", ("ink", hue, spot), op.start, op.end, text="".join(shown), color=st.fill,
-                         size=chars, appended=appended(op.start))
+                         size=chars, appended=appended(op.start), rx=tx, ry=ty)
                 if n in ("'", '"'):  # 줄 바꿈까지 하는 연산자는 삭제하면 줄이 밀린다
                     u.fb = st.tr
                     last_ink = None
@@ -935,6 +954,18 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
 
 
 # --------------------------------------------------------------------------- 후보/엔진
+
+
+def _region(u) -> str:
+    """개체가 놓인 쪽 영역 이름."""
+    if u.ry is not None:
+        if u.ry > 0.92:
+            return "머리글"
+        if u.ry < 0.08:
+            return "바닥글"
+    if u.rx is not None and (u.rx < 0.06 or u.rx > 0.94):
+        return "좌우 여백"
+    return "본문"
 
 
 @dataclass
@@ -1107,6 +1138,15 @@ class WatermarkDoc:
             items = [(pn, u) for pn, u in items if not inside_mc(pn, u)]
             if not items:
                 continue
+            if key[0] == "ink":  # 같은 색이라는 이유만으로 묶지 않고 역할(글자/도형)·위치 영역으로 나눈다
+                sub: dict[tuple, list] = {}
+                for pn, u in items:
+                    sub.setdefault(key + (u.name == "shape", _region(u)), []).append((pn, u))
+                for k2, it2 in sub.items():
+                    c = self._score_ink(k2, it2, total)
+                    if c:
+                        cands.append(c)
+                continue
             c = self._score_units(key, items, total)
             if c:
                 cands.append(c)
@@ -1140,6 +1180,65 @@ class WatermarkDoc:
             progress(1.0, "분석 완료")
         return cands
 
+    def _score_ink(self, key, items, total) -> Optional[Candidate]:
+        """색 글자/도형 묶음. 색만으로는 근거가 안 되므로 위치 일관성·반복·별색·가장자리 같은 증거가 있어야 후보가 된다."""
+        _k, hue, spot, shape, region = key
+        pages = sorted({pn for pn, _ in items})
+        n_pages = len(pages)
+        count = len(items)
+        chars = int(sum(u.size for _, u in items)) if not shape else 0
+        if not shape and chars < 3:
+            return None
+        if shape and region == "본문" and not spot:  # 본문 한가운데의 일반 색 도형은 디자인 요소라 근거에서 제외
+            return None
+        score, reasons = 0.0, []
+        if spot:
+            score += 2.0
+            reasons.append("별색(스팟 잉크)으로만 인쇄된 층 — 해설·정답 층일 가능성")
+        # 여러 쪽의 같은 자리(가로·세로 2% 격자)에 놓였는지
+        cells: dict[tuple, set] = {}
+        for pn, u in items:
+            if u.rx is not None and u.ry is not None:
+                cells.setdefault((round(u.rx * 50), round(u.ry * 50)), set()).add(pn)
+        best = max((len(v) for v in cells.values()), default=0)
+        if best >= 3 and best >= 0.4 * total:
+            score += 2.0
+            reasons.append(f"{best}개 쪽의 같은 자리에 반복")
+        elif best >= 2 and best >= 0.4 * total:
+            score += 1.0
+            reasons.append(f"{best}개 쪽의 같은 자리에 반복")
+        if not shape:
+            texts: dict[str, set] = {}
+            for pn, u in items:
+                t = re.sub(r"\s+", "", u.text)
+                if t:
+                    texts.setdefault(t, set()).add(pn)
+            rep_n = max((len(v) for v in texts.values()), default=0)
+            if rep_n >= 3 and rep_n >= 0.4 * total:
+                score += 1.5
+                reasons.append(f"같은 글자가 {rep_n}개 쪽에 반복")
+        if region in ("머리글", "바닥글", "좌우 여백"):
+            score += 1.0
+            reasons.append(f"{region} 자리")
+        cols = [u.color for _, u in items if u.color]
+        if cols and sum(1 for c in cols if min(c) >= 0.8) >= 0.6 * len(cols):
+            score += 1.0
+            reasons.append("옅은 색")
+        if score < LIST_THRESHOLD:
+            return None
+        role = "도형" if shape else f"글자 약 {chars}자"
+        sample = ""
+        if not shape:
+            first = next((u.text.strip() for _, u in items if u.text.strip()), "")
+            sample = f" · 예) {first[:20]}" if first else ""
+        kind_txt = f"{hue} 별색" if spot else hue
+        detail = f"{kind_txt} · {region} · {role}({count}곳){sample}"
+        c = Candidate("", "ink", KIND_LABEL["ink"], detail, round(min(score, 2.9), 1),
+                      reasons + ["워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
+        for pn, u in items:
+            c.units.setdefault(pn, []).append(u)
+        return c
+
     def _score_units(self, key, items, total) -> Optional[Candidate]:
         pages = sorted({pn for pn, _ in items})
         u0 = items[0][1]
@@ -1152,20 +1251,6 @@ class WatermarkDoc:
                           f"{key[1]} 가로줄 · 폭 약 {avg * 100:.0f}% · {len(items)}개", 2.5,
                           ["머리글/바닥글 자리의 얇고 긴 가로줄. 본문 구분선일 수 있으니 미리보기로 확인하세요"],
                           pages, pages[0])
-            for pn, u in items:
-                c.units.setdefault(pn, []).append(u)
-            return c
-        if kind == "ink":
-            shapes = sum(1 for _, u in items if u.name == "shape")
-            chars = int(sum(u.size for _, u in items))
-            if chars < 5 and (shapes < 3 or not key[2]):  # 일반 색 도형만 있는 묶음은 디자인 요소라 제외
-                return None
-            kind_txt = f"{key[1]} 별색" if key[2] else f"{key[1]}"
-            parts = ([f"글자 약 {chars}자"] if chars else []) + ([f"표·선·표시 {shapes}개"] if shapes else [])
-            note = ("별색(스팟 잉크)으로만 인쇄된 글자와 도형 — 해설·정답 층일 가능성이 큽니다. " if key[2]
-                    else "특정 색으로 칠해진 글자와 도형. ")
-            c = Candidate("", "ink", KIND_LABEL["ink"], f"{kind_txt} · " + " · ".join(parts), 2.0,
-                          [note + "워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
             for pn, u in items:
                 c.units.setdefault(pn, []).append(u)
             return c
