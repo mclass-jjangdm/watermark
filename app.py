@@ -385,7 +385,7 @@ class App(tk.Tk):
         base, _ = os.path.splitext(os.path.basename(src))
         out = filedialog.asksaveasfilename(
             title="저장할 PDF 이름", defaultextension=".pdf", initialdir=os.path.dirname(src),
-            initialfile=f"{base}_워터마크제거.pdf", filetypes=[("PDF 문서", "*.pdf")])
+            initialfile=f"{base}_rw.pdf", filetypes=[("PDF 문서", "*.pdf")])
         if not out:
             return
         if os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(src)):

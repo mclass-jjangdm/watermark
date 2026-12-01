@@ -20,7 +20,8 @@ KEYWORD_RE = re.compile(
     re.I,
 )
 _ID_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-./]{9,}")
-_COPYRIGHT_RE = re.compile(r"©|\(c\)|copyright|all rights reserved|저작권|무단\s*(전재|복제|복사)", re.I)
+_COPYRIGHT_RE = re.compile(r"©|\(c\)|copyright|all rights reserved", re.I)
+_COPYRIGHT_KO_RE = re.compile(r"저작권|무단\s*(전재|복제|복사)")  # 본문 조각과 구분하려고 문장 길이 조건과 함께만 쓴다
 LIST_THRESHOLD = 2.0     # 이 점수 이상이면 후보 목록에 표시
 DEFAULT_ON = 3.0          # 이 점수 이상이면 기본 선택
 
@@ -905,10 +906,21 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
             tgt = res.xobject_target(nm)
             if sub == "Image":
                 g = lambda k: doc.xref_get_key(xref, k)[1]
-                key = ("image", g("Width"), g("Height"), g("Length"))
+                ik = ("image-hash", xref)
+                if ik not in res.cache:  # 같은 그림인지 크기·길이만으로는 모호하므로 내용 해시도 쓴다
+                    try:
+                        res.cache[ik] = hashlib.sha1(doc.xref_stream_raw(xref) or b"").hexdigest()[:12]
+                    except Exception:
+                        res.cache[ik] = ""
+                key = ("image", g("Width"), g("Height"), g("Length"), res.cache[ik])
+                ix = iy = None
+                if bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                    c_ = st.ctm
+                    ix = ((c_[0] + c_[2]) / 2 + c_[4] - bounds[0]) / (bounds[2] - bounds[0])
+                    iy = ((c_[1] + c_[3]) / 2 + c_[5] - bounds[1]) / (bounds[3] - bounds[1])
                 out.units.append(Unit("image", key, op.start, op.end, alpha=st.alpha, angle=ctm_dev,
                                       area=det / page_area if page_area else 0, appended=appended(op.start),
-                                      name=nm, xref=xref, target=tgt,
+                                      name=nm, xref=xref, target=tgt, rx=ix, ry=iy,
                                       label=f"이미지 {g('Width')}×{g('Height')}px"))
             elif sub == "Form":
                 ratio, ctm_f = _form_area(doc, xref, st.ctm, page_area)
@@ -940,10 +952,11 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                     res.cache[ck] = (digest, ftxt, fang, falpha, fsize)
                 digest, ftxt, fang, falpha, fsize = res.cache[ck]
                 fkey = ("form", digest)
-                fry = None
-                if bounds and bounds[3] > bounds[1]:
+                fry = frx = None
+                if bounds and bounds[3] > bounds[1] and bounds[2] > bounds[0]:
                     fry = (ctm_f[5] - bounds[1]) / (bounds[3] - bounds[1])
-                out.units.append(Unit("form", fkey, op.start, op.end, text=ftxt, ry=fry,
+                    frx = (ctm_f[4] - bounds[0]) / (bounds[2] - bounds[0])
+                out.units.append(Unit("form", fkey, op.start, op.end, text=ftxt, ry=fry, rx=frx,
                                       angle=max(ctm_dev, fang), size=fsize, alpha=min(st.alpha, falpha),
                                       area=ratio, appended=appended(op.start), name=nm, xref=xref,
                                       target=tgt, label=ftxt or "폼 개체"))
@@ -954,6 +967,25 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
 
 
 # --------------------------------------------------------------------------- 후보/엔진
+
+
+def _pos_clusters(items, tol: float = 0.02) -> tuple[list, list]:
+    """(쪽, 개체) 목록을 위치(rx, ry)가 tol 안으로 같은 것끼리 묶는다. 위치를 모르는 것은 따로 돌려준다."""
+    clusters: list[list] = []
+    centers: list[tuple] = []
+    unknown = []
+    for pn, u in items:
+        if u.rx is None or u.ry is None:
+            unknown.append((pn, u))
+            continue
+        for i, (cx, cy) in enumerate(centers):
+            if abs(u.rx - cx) <= tol and abs(u.ry - cy) <= tol:
+                clusters[i].append((pn, u))
+                break
+        else:
+            centers.append((u.rx, u.ry))
+            clusters.append([(pn, u)])
+    return clusters, unknown
 
 
 def _region(u) -> str:
@@ -1147,6 +1179,16 @@ class WatermarkDoc:
                     if c:
                         cands.append(c)
                 continue
+            if key[0] == "image":
+                clusters, unknown = _pos_clusters(items)
+                multi = [c for c in clusters if len({pn for pn, _ in c}) >= 2]
+                if multi and (len(multi) > 1 or len(multi[0]) < len(items)):
+                    rest = list(unknown) + [x for c in clusters if c not in multi for x in c]
+                    for part in multi + ([rest] if rest else []):
+                        c = self._score_units(key, part, total)
+                        if c:
+                            cands.append(c)
+                    continue
             c = self._score_units(key, items, total)
             if c:
                 cands.append(c)
@@ -1282,7 +1324,7 @@ class WatermarkDoc:
                     and re.search(r"\d", text) and re.search(r"[A-Za-z]", text):
                 score += 3.0
                 reasons.append("페이지 가장자리의 작은 식별 코드(문서 추적용일 가능성)")
-            elif edge and _COPYRIGHT_RE.search(text):
+            elif edge and (_COPYRIGHT_RE.search(text) or (len(text.strip()) >= 15 and _COPYRIGHT_KO_RE.search(text))):
                 score += 3.0
                 reasons.append("페이지 가장자리의 저작권 표기")
         col = u0.color
@@ -1297,6 +1339,13 @@ class WatermarkDoc:
         if repeated and (kind != "text" or len(text) >= 6):
             score += 2.0 if kind == "form" else 1.5
             reasons.append(f"{len(pages)}개 페이지에서 반복")
+        if kind in ("image", "form") and not (repeated and kind == "form"):
+            clusters, _unk = _pos_clusters(items)
+            best = max((len({pn for pn, _ in c}) for c in clusters), default=0)
+            if best >= 3 and best >= 0.25 * total or best >= 2 and best >= 0.6 * total:
+                score += 2.0
+                reasons.append(f"같은 그림이 {best}개 쪽의 같은 자리에 반복" if kind == "image"
+                               else f"같은 개체가 {best}개 쪽의 같은 자리에 반복")
         if any(u.appended for _, u in items):
             score += 1.5
             reasons.append("본문 뒤에 덧붙여진 개체")
@@ -1306,6 +1355,10 @@ class WatermarkDoc:
         if kind == "image" and max(u.area for _, u in items) >= 0.25:
             score += 1.0
             reasons.append("페이지 대부분을 덮음")
+        if kind == "image" and score >= DEFAULT_ON and not (
+                min_alpha < 0.95 or any(u.angle >= 5 for _, u in items)
+                or max(u.area for _, u in items) >= 0.25 or KEYWORD_RE.search(text or "")):
+            score = min(score, 2.9)  # 같은 자리 반복·덧붙임만으로는 자동 선택하지 않고, 후보로만 보여 사용자가 고르게 한다
         if kind == "form" and not text:
             score = min(score, 2.5)  # 글자 없는 배경성 폼(그림자 등)은 추천하지 않는다
         if score < LIST_THRESHOLD:
