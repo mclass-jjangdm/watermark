@@ -63,6 +63,10 @@ class App(tk.Tk):
 
         self._build()
         self.after(100, self._poll)
+        try:
+            self._enable_drop()
+        except Exception:
+            pass
         if initial and os.path.isfile(initial):
             self.after(200, lambda: self.open_file(initial))
 
@@ -71,7 +75,7 @@ class App(tk.Tk):
         top = ttk.Frame(self, padding=(10, 8))
         top.pack(fill="x")
         ttk.Button(top, text="PDF 열기…", command=self.choose_file).pack(side="left")
-        self.path_var = tk.StringVar(value="PDF 파일을 열어 주세요. (exe 아이콘에 PDF를 끌어 놓아도 열립니다)")
+        self.path_var = tk.StringVar(value="PDF 파일을 열어 주세요. (이 창에 PDF를 끌어 놓아도 열립니다)")
         ttk.Label(top, textvariable=self.path_var, foreground="#555").pack(side="left", padx=12)
 
         body = ttk.PanedWindow(self, orient="horizontal")
@@ -130,6 +134,57 @@ class App(tk.Tk):
         self.progress.pack(side="left")
         self.status_var = tk.StringVar(value="대기 중")
         ttk.Label(bottom, textvariable=self.status_var).pack(side="left", padx=10)
+
+    # ------------------------------------------------------------------ 드래그 앤 드롭 (Windows, 추가 의존성 없음)
+    def _enable_drop(self):
+        if sys.platform != "win32":
+            return
+        from ctypes import wintypes
+        user32, shell32 = ctypes.windll.user32, ctypes.windll.shell32
+        WM_DROPFILES, GWL_WNDPROC = 0x0233, -4
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.GetParent.restype = wintypes.HWND
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.CallWindowProcW.restype = LRESULT
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+                                           wintypes.WPARAM, wintypes.LPARAM]
+        shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+
+        self.update_idletasks()
+        hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+        old = {}
+
+        def proc(h, msg, wp, lp):
+            if msg == WM_DROPFILES:
+                n = shell32.DragQueryFileW(wp, 0xFFFFFFFF, None, 0)
+                files = []
+                for i in range(n):
+                    buf = ctypes.create_unicode_buffer(1024)
+                    shell32.DragQueryFileW(wp, i, buf, 1024)
+                    files.append(buf.value)
+                shell32.DragFinish(wp)
+                self.after(0, lambda: self._on_drop(files))
+                return 0
+            return user32.CallWindowProcW(old["p"], h, msg, wp, lp)
+
+        self._wndproc = WNDPROC(proc)  # 참조 유지(GC 방지)
+        old["p"] = user32.SetWindowLongPtrW(hwnd, GWL_WNDPROC, ctypes.cast(self._wndproc, ctypes.c_void_p))
+        shell32.DragAcceptFiles(hwnd, True)
+
+    def _on_drop(self, files: list[str]):
+        if self._busy:
+            messagebox.showinfo(APP_NAME, "작업이 끝난 뒤에 다시 시도해 주세요.")
+            return
+        pdfs = [f for f in files if f.lower().endswith(".pdf") and os.path.isfile(f)]
+        if not pdfs:
+            messagebox.showwarning(APP_NAME, "PDF 파일만 열 수 있습니다.")
+            return
+        self.open_file(pdfs[0])
 
     # ------------------------------------------------------------------ 파일 열기
     def choose_file(self):
