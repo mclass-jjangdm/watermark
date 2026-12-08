@@ -368,6 +368,51 @@ class _FontDec:
         return None
 
 
+def _eval_ps_function(code: str, inputs: list, n_out: int) -> Optional[list]:
+    """PDF FunctionType 4(PostScript 계산식)를 산술/스택 연산 범위에서만 평가한다. 모르는 연산이 있으면 None."""
+    toks = re.findall(r"[{}]|[^\s{}]+", code)
+    if not toks or toks[0] != "{":
+        return None
+    stack = [float(x) for x in inputs]
+    try:
+        for steps, t in enumerate(toks[1:]):
+            if steps > 2000:
+                return None
+            if t == "}":
+                continue
+            if re.fullmatch(r"[-+]?(\d+\.?\d*|\.\d+)", t):
+                stack.append(float(t))
+            elif t in ("add", "sub", "mul", "div"):
+                b, a = stack.pop(), stack.pop()
+                stack.append(a + b if t == "add" else a - b if t == "sub" else a * b if t == "mul" else a / b)
+            elif t == "neg":
+                stack.append(-stack.pop())
+            elif t == "pop":
+                stack.pop()
+            elif t == "dup":
+                stack.append(stack[-1])
+            elif t == "exch":
+                stack[-1], stack[-2] = stack[-2], stack[-1]
+            elif t == "index":
+                k = int(stack.pop())
+                stack.append(stack[-1 - k])
+            elif t == "copy":
+                k = int(stack.pop())
+                if k:
+                    stack.extend(stack[-k:])
+            elif t == "roll":
+                j, k = int(stack.pop()), int(stack.pop())
+                if k > 0 and j % k:
+                    j %= k
+                    part = stack[-k:]
+                    stack[-k:] = part[-j:] + part[:-j]
+            else:
+                return None
+    except (IndexError, ZeroDivisionError, ValueError):
+        return None
+    return stack[-n_out:] if len(stack) >= n_out else None
+
+
 class _Res:
     """페이지/폼의 Resources에서 이름 → 객체를 필요할 때 찾아 준다."""
 
@@ -452,7 +497,15 @@ class _Res:
             k = ("full", cs_name)
             if k not in self._memo:
                 full = self.tint_to_rgb(cs_name, [1.0])
-                self._memo[k] = _hue_name(full) if full else None
+                hue = _hue_name(full) if full else None
+                if full is None:  # 변환 함수를 못 읽어도 이름 있는 별색(예: teacher)은 별색으로 다룬다
+                    v = self.sub("ColorSpace")[0].get(cs_name, "")
+                    xr = _xref_of(v)
+                    txt = self.doc.xref_object(xr, compressed=True) if xr else v
+                    m = re.match(r"\s*\[\s*/(?:Separation|DeviceN)\s*/?([^\s/\[\]]*)", txt or "")
+                    if m and m.group(1) not in ("All", "None", ""):
+                        hue = f"별색 {m.group(1)}"
+                self._memo[k] = hue
             return self._memo[k]
         return _hue_name(rgb) if rgb else None
 
@@ -464,8 +517,8 @@ class _Res:
         txt = doc.xref_object(xr, compressed=True) if xr else v
         if re.match(r"\s*\[\s*/ICCBased", txt or ""):
             return _comps_to_rgb(vals)
-        m = re.match(r"\s*\[\s*/Separation\s*/[^\s/\[\]]+\s*(?:/[^\s/\[\]]+|\[[^\]]*\])\s*(\d+\s+0\s+R|<<.*>>)",
-                     txt or "", re.S)
+        m = re.match(r"\s*\[\s*/Separation\s*/[^\s/\[\]]+\s*(?:/[^\s/\[\]]+|\[[^\]]*\]|\d+\s+0\s+R)\s*"
+                     r"(\d+\s+0\s+R|<<.*>>)", txt or "", re.S)
         if not m or not vals:
             return None
         try:
@@ -483,6 +536,11 @@ class _Res:
 
             c0, c1 = nums("C0", [0.0]), nums("C1", [1.0])
             n = nums("N", [1.0])[0]
+            if re.search(r"/FunctionType\s*4\b", fn_txt) and fn.endswith("R"):  # PostScript 계산식 변환 함수
+                n_out = len(nums("Range", [])) // 2
+                code = (doc.xref_stream(fx) or b"").decode("latin-1")
+                out = _eval_ps_function(code, [min(1.0, max(0.0, vals[0]))], n_out) if n_out else None
+                return _comps_to_rgb([min(1.0, max(0.0, x)) for x in out]) if out else None
             if not re.search(r"/FunctionType\s*2\b", fn_txt) or len(c0) != len(c1):
                 return None
             t = min(1.0, max(0.0, vals[0])) ** n
@@ -1173,7 +1231,9 @@ class WatermarkDoc:
             if key[0] == "ink":  # 같은 색이라는 이유만으로 묶지 않고 역할(글자/도형)·위치 영역으로 나눈다
                 sub: dict[tuple, list] = {}
                 for pn, u in items:
-                    sub.setdefault(key + (u.name == "shape", _region(u)), []).append((pn, u))
+                    # 별색은 한 장의 인쇄 층이라 글자·도형·위치를 나누지 않고 하나로 묶는다
+                    k2 = key + ("mix", "전체") if key[2] else key + (u.name == "shape", _region(u))
+                    sub.setdefault(k2, []).append((pn, u))
                 for k2, it2 in sub.items():
                     c = self._score_ink(k2, it2, total)
                     if c:
@@ -1228,8 +1288,14 @@ class WatermarkDoc:
         pages = sorted({pn for pn, _ in items})
         n_pages = len(pages)
         count = len(items)
-        chars = int(sum(u.size for _, u in items)) if not shape else 0
-        if not shape and chars < 3:
+        mixed = shape == "mix"
+        chars = int(sum(u.size for _, u in items if u.name != "shape")) if shape in (False, "mix") else 0
+        shapes_n = sum(1 for _, u in items if u.name == "shape")
+        if mixed:
+            shape = False
+            if chars + shapes_n < 3:
+                return None
+        elif not shape and chars < 3:
             return None
         if shape and region == "본문" and not spot:  # 본문 한가운데의 일반 색 도형은 디자인 요소라 근거에서 제외
             return None
@@ -1268,13 +1334,16 @@ class WatermarkDoc:
             reasons.append("옅은 색")
         if score < LIST_THRESHOLD:
             return None
-        role = "도형" if shape else f"글자 약 {chars}자"
+        if mixed:
+            role = " · ".join(([f"글자 약 {chars}자"] if chars else []) + ([f"표·선·표시 {shapes_n}개"] if shapes_n else []))
+        else:
+            role = "도형" if shape else f"글자 약 {chars}자"
         sample = ""
         if not shape:
-            first = next((u.text.strip() for _, u in items if u.text.strip()), "")
+            first = next((u.text.strip() for _, u in items if u.text.strip() and u.name != "shape"), "")
             sample = f" · 예) {first[:20]}" if first else ""
-        kind_txt = f"{hue} 별색" if spot else hue
-        detail = f"{kind_txt} · {region} · {role}({count}곳){sample}"
+        kind_txt = hue if hue.startswith("별색") else (f"{hue} 별색" if spot else hue)
+        detail = (f"{kind_txt} · {role}{sample}" if mixed else f"{kind_txt} · {region} · {role}({count}곳){sample}")
         c = Candidate("", "ink", KIND_LABEL["ink"], detail, round(min(score, 2.9), 1),
                       reasons + ["워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
         for pn, u in items:
