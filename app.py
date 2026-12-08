@@ -168,7 +168,7 @@ class App(tk.Tk):
                     shell32.DragQueryFileW(wp, i, buf, 1024)
                     files.append(buf.value)
                 shell32.DragFinish(wp)
-                self.after(0, lambda: self._on_drop(files))
+                self._q.put(("drop", files))  # Tk를 직접 부르면 GIL 충돌로 죽으므로 큐에만 넣고 _poll이 처리한다
                 return 0
             return user32.CallWindowProcW(old["p"], h, msg, wp, lp)
 
@@ -242,6 +242,8 @@ class App(tk.Tk):
                 if m[0] == "progress":
                     self.progress.configure(value=m[1] * 100)
                     self.status_var.set(m[2])
+                elif m[0] == "drop":
+                    self._on_drop(m[1])
                 elif m[0] == "analyzed":
                     self._busy = False
                     self._fill_candidates()
