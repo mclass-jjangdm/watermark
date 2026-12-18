@@ -35,9 +35,9 @@ class App(tk.Tk):
     def __init__(self, initial: str | None = None):
         super().__init__()
         self.title(APP_NAME)
-        # 처음 창은 기존(1180x760)의 두 배 크기. 화면보다 크면 화면 안에 들어오게 줄이고 가운데에 둔다.
+        # 처음 창은 기존(1180x760)의 두 배의 3분의 2 크기(약 1573x1013). 화면보다 크면 화면 안에 들어오게 줄이고 가운데에 둔다.
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w, h = min(1180 * 2, sw - 40), min(760 * 2, sh - 100)
+        w, h = min(1180 * 4 // 3, sw - 40), min(760 * 4 // 3, sh - 100)
         self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2 - 20)}")
         self.minsize(900, 560)
         try:
