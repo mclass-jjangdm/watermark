@@ -35,7 +35,10 @@ class App(tk.Tk):
     def __init__(self, initial: str | None = None):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("1180x760")
+        # 처음 창은 기존(1180x760)의 두 배 크기. 화면보다 크면 화면 안에 들어오게 줄이고 가운데에 둔다.
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(1180 * 2, sw - 40), min(760 * 2, sh - 100)
+        self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2 - 20)}")
         self.minsize(900, 560)
         try:
             self._icon = ImageTk.PhotoImage(make_icon(64))
@@ -122,6 +125,8 @@ class App(tk.Tk):
         self.canvas = tk.Canvas(right, background="#7a7f87", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self._on_resize)
+        # 마우스 휠: 위로 굴리면 이전 쪽, 아래로 굴리면 다음 쪽
+        self.canvas.bind("<MouseWheel>", lambda e: self.goto(self.page + (-1 if e.delta > 0 else 1)))
         self.bind("<Left>", lambda e: self.goto(self.page - 1) if self.focus_get() is not self.tree else None)
         self.bind("<Right>", lambda e: self.goto(self.page + 1) if self.focus_get() is not self.tree else None)
 
