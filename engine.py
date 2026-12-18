@@ -603,6 +603,7 @@ class Unit:
     path: tuple = ()          # 페이지에서 이 개체가 든 폼 XObject까지의 이름 경로 (빈 튜플이면 페이지 본문)
     ry: Optional[float] = None  # 글자 위치의 세로 상대값(0=아래, 1=위)
     rx: Optional[float] = None  # 가로 상대값(0=왼쪽, 1=오른쪽)
+    box: Optional[tuple] = None  # 도형이 차지하는 쪽 상대 영역 (x0, y0, x1, y1)
 
 
 # CMYK 모서리 색(대략적인 SWOP 인쇄색) 사이를 보간해서 RGB로 바꾼다.
@@ -809,8 +810,22 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                 if hue:
                     spot = bool(scs and res.is_spot(scs))
                     sx = sy = None
+                    sbox = None
                     if bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
                         c_ = st.ctm
+                        corners = None
+                        if path_rect is not None:
+                            qx0, qy0, qw, qh = path_rect
+                            corners = [(qx0, qy0), (qx0 + qw, qy0), (qx0, qy0 + qh), (qx0 + qw, qy0 + qh)]
+                            corners = [(c_[0] * a + c_[2] * b + c_[4], c_[1] * a + c_[3] * b + c_[5])
+                                       for a, b in corners]
+                        elif len(path_pts) >= 2:
+                            corners = list(path_pts)
+                        if corners:
+                            bw, bh = bounds[2] - bounds[0], bounds[3] - bounds[1]
+                            xs, ys = [p[0] for p in corners], [p[1] for p in corners]
+                            sbox = ((min(xs) - bounds[0]) / bw, (min(ys) - bounds[1]) / bh,
+                                    (max(xs) - bounds[0]) / bw, (max(ys) - bounds[1]) / bh)
                         if path_rect is not None:
                             qx, qy = path_rect[0] + path_rect[2] / 2, path_rect[1] + path_rect[3] / 2
                             px, py = c_[0] * qx + c_[2] * qy + c_[4], c_[1] * qx + c_[3] * qy + c_[5]
@@ -822,7 +837,8 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                             sx = (px - bounds[0]) / (bounds[2] - bounds[0])
                             sy = (py - bounds[1]) / (bounds[3] - bounds[1])
                     out.units.append(Unit("ink", ("ink", hue, spot), path_start, op.end, name="shape",
-                                          color=col, appended=appended(path_start), rx=sx, ry=sy))
+                                          color=col, appended=appended(path_start), rx=sx, ry=sy,
+                                          alpha=st.alpha, box=sbox))
             if path_start is not None and not clip_pending and n != "n" and bounds and bounds[2] > bounds[0] \
                     and bounds[3] > bounds[1]:
                 # 머리글/바닥글 자리의 얇고 긴 가로줄(선을 긋거나 아주 얇은 사각형을 채운 것)
@@ -1213,7 +1229,6 @@ class WatermarkDoc:
                 if info:
                     annot_groups.setdefault(info["key"], []).append((pn, idx, xref, info))
 
-        cands: list[Candidate] = []
         # 마크드 콘텐츠 후보에 완전히 포함되는 단위는 중복 보고하지 않는다.
         mc_ranges: dict[tuple, list] = {}
         for key, items in groups.items():
@@ -1223,6 +1238,10 @@ class WatermarkDoc:
 
         def inside_mc(pn, u):
             return u.kind != "mc" and any(s <= u.start and u.end <= e for s, e in mc_ranges.get((pn, u.path), ()))
+
+        cands: list[Candidate] = []
+        for c in self._marked_candidates(groups, total):
+            cands.append(c)
 
         for key, items in groups.items():
             items = [(pn, u) for pn, u in items if not inside_mc(pn, u)]
@@ -1280,6 +1299,74 @@ class WatermarkDoc:
         self.candidates = cands
         if progress:
             progress(1.0, "분석 완료")
+        return cands
+
+    @staticmethod
+    def _marked_candidates(groups: dict, total: int) -> list:
+        """반투명 색 칠(형광펜 같은 표시)이 겹쳐 있는 색 글자·도형을 표시와 함께 하나의 후보로 묶는다.
+        묶인 개체는 일반 색상 묶음(groups)에서 뺀다."""
+        per_page: dict[int, list] = {}
+        for key, items in groups.items():
+            if key[0] == "ink":
+                for pn, u in items:
+                    per_page.setdefault(pn, []).append((key, u))
+
+        def is_marker(u) -> bool:
+            if u.name != "shape" or u.alpha >= 0.95 or not u.box:
+                return False
+            x0, y0, x1, y1 = u.box
+            return 0 < (x1 - x0) * (y1 - y0) <= 0.03
+
+        pad = 0.006
+        out: dict[tuple, list] = {}
+        used: set[int] = set()
+        for pn, lst in per_page.items():
+            markers = [(k, u) for k, u in lst if is_marker(u)]
+            if not markers:
+                continue
+            mids = {id(u) for _k, u in markers}
+            covered: dict[int, tuple] = {}
+            mark_of: dict[int, list] = {}
+            for _mk, mu in markers:
+                x0, y0, x1, y1 = mu.box
+                for k, u in lst:
+                    if id(u) in mids or u.rx is None or u.ry is None:
+                        continue
+                    if x0 - pad <= u.rx <= x1 + pad and y0 - pad <= u.ry <= y1 + pad:
+                        covered.setdefault(id(u), (k, u))
+                        mark_of.setdefault(id(mu), []).append(k)
+            for mk, mu in markers:
+                if id(mu) in mark_of:
+                    covered.setdefault(id(mu), (mk, mu))
+            for k, u in covered.values():
+                if id(u) in mids:  # 표시는 처음 덮은 개체의 색 묶음을 따라간다
+                    k = mark_of[id(u)][0]
+                out.setdefault((k[1], k[2]), []).append((pn, u))
+                used.add(id(u))
+        if not used:
+            return []
+        for key in list(groups):
+            if key[0] == "ink":
+                groups[key] = [(pn, u) for pn, u in groups[key] if id(u) not in used]
+                if not groups[key]:
+                    del groups[key]
+        cands = []
+        for (hue, spot), items in out.items():
+            body = [(pn, u) for pn, u in items if not is_marker(u)]
+            marks = [(pn, u) for pn, u in items if is_marker(u)]
+            chars = int(sum(u.size for _, u in body if u.name != "shape"))
+            shapes_n = sum(1 for _, u in body if u.name == "shape")
+            role = " · ".join(([f"글자 약 {chars}자"] if chars else []) + ([f"도형 {shapes_n}개"] if shapes_n else []))
+            first = next((u.text.strip() for _, u in body if u.name != "shape" and u.text.strip()), "")
+            sample = f" · 예) {first[:20]}" if first else ""
+            pages = sorted({pn for pn, _ in items})
+            c = Candidate("", "ink", KIND_LABEL["ink"],
+                          f"{hue} · 표시로 덮인 {role or '요소'}(표시 {len(marks)}개){sample}", 2.5,
+                          ["반투명한 색 표시(형광펜처럼 칠한 사각형)가 겹쳐 있음 — 정답·해설을 가린 표시일 가능성",
+                           "워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
+            for pn, u in items:
+                c.units.setdefault(pn, []).append(u)
+            cands.append(c)
         return cands
 
     def _score_ink(self, key, items, total) -> Optional[Candidate]:
