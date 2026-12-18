@@ -1240,7 +1240,7 @@ class WatermarkDoc:
             return u.kind != "mc" and any(s <= u.start and u.end <= e for s, e in mc_ranges.get((pn, u.path), ()))
 
         cands: list[Candidate] = []
-        for c in self._marked_candidates(groups, total):
+        for c in self._answer_candidates(groups, total):
             cands.append(c)
 
         for key, items in groups.items():
@@ -1302,67 +1302,45 @@ class WatermarkDoc:
         return cands
 
     @staticmethod
-    def _marked_candidates(groups: dict, total: int) -> list:
-        """반투명 색 칠(형광펜 같은 표시)이 겹쳐 있는 색 글자·도형을 표시와 함께 하나의 후보로 묶는다.
-        묶인 개체는 일반 색상 묶음(groups)에서 뺀다."""
-        per_page: dict[int, list] = {}
-        for key, items in groups.items():
-            if key[0] == "ink":
-                for pn, u in items:
-                    per_page.setdefault(pn, []).append((key, u))
+    def _answer_candidates(groups: dict, total: int) -> list:
+        """본문에 '답 N'(정답 표기)이 있으면, 그 글자와 정확히 같은 색의 본문 글자·작은 도형(정답 체크 등)을
+        하나의 후보로 묶는다. 묶인 개체는 일반 색상 묶음(groups)에서 뺀다."""
+        ink = [(pn, u) for k, items in groups.items() if k[0] == "ink" for pn, u in items]
 
-        def is_marker(u) -> bool:
-            if u.name != "shape" or u.alpha >= 0.95 or not u.box:
-                return False
-            x0, y0, x1, y1 = u.box
-            return 0 < (x1 - x0) * (y1 - y0) <= 0.03
+        def ckey(u):
+            return tuple(round(x, 2) for x in u.color) if u.color else None
 
-        pad = 0.006
+        ans_re = re.compile(r"(정답|답)(\s*[\d,.\-]+)?")
+        seeds = {ckey(u) for _pn, u in ink
+                 if u.name != "shape" and ckey(u) and _region(u) == "본문" and ans_re.fullmatch(u.text.strip())}
         out: dict[tuple, list] = {}
-        used: set[int] = set()
-        for pn, lst in per_page.items():
-            markers = [(k, u) for k, u in lst if is_marker(u)]
-            if not markers:
+        for pn, u in ink:
+            c = ckey(u)
+            if c not in seeds or _region(u) != "본문":
                 continue
-            mids = {id(u) for _k, u in markers}
-            covered: dict[int, tuple] = {}
-            mark_of: dict[int, list] = {}
-            for _mk, mu in markers:
-                x0, y0, x1, y1 = mu.box
-                for k, u in lst:
-                    if id(u) in mids or u.rx is None or u.ry is None:
-                        continue
-                    if x0 - pad <= u.rx <= x1 + pad and y0 - pad <= u.ry <= y1 + pad:
-                        covered.setdefault(id(u), (k, u))
-                        mark_of.setdefault(id(mu), []).append(k)
-            for mk, mu in markers:
-                if id(mu) in mark_of:
-                    covered.setdefault(id(mu), (mk, mu))
-            for k, u in covered.values():
-                if id(u) in mids:  # 표시는 처음 덮은 개체의 색 묶음을 따라간다
-                    k = mark_of[id(u)][0]
-                out.setdefault((k[1], k[2]), []).append((pn, u))
-                used.add(id(u))
-        if not used:
+            if u.name == "shape" and not (u.box and (u.box[2] - u.box[0]) * (u.box[3] - u.box[1]) <= 0.01):
+                continue
+            out.setdefault(c, []).append((pn, u))
+        if not out:
             return []
+        used = {id(u) for items in out.values() for _pn, u in items}
         for key in list(groups):
             if key[0] == "ink":
                 groups[key] = [(pn, u) for pn, u in groups[key] if id(u) not in used]
                 if not groups[key]:
                     del groups[key]
         cands = []
-        for (hue, spot), items in out.items():
-            body = [(pn, u) for pn, u in items if not is_marker(u)]
-            marks = [(pn, u) for pn, u in items if is_marker(u)]
-            chars = int(sum(u.size for _, u in body if u.name != "shape"))
-            shapes_n = sum(1 for _, u in body if u.name == "shape")
+        for items in out.values():
+            u0 = items[0][1]
+            hue = u0.key[1]
+            chars = int(sum(u.size for _, u in items if u.name != "shape"))
+            shapes_n = sum(1 for _, u in items if u.name == "shape")
             role = " · ".join(([f"글자 약 {chars}자"] if chars else []) + ([f"도형 {shapes_n}개"] if shapes_n else []))
-            first = next((u.text.strip() for _, u in body if u.name != "shape" and u.text.strip()), "")
-            sample = f" · 예) {first[:20]}" if first else ""
+            first = next((u.text.strip() for _, u in items if ans_re.fullmatch(u.text.strip())), "")
             pages = sorted({pn for pn, _ in items})
             c = Candidate("", "ink", KIND_LABEL["ink"],
-                          f"{hue} · 표시로 덮인 {role or '요소'}(표시 {len(marks)}개){sample}", 2.5,
-                          ["반투명한 색 표시(형광펜처럼 칠한 사각형)가 겹쳐 있음 — 정답·해설을 가린 표시일 가능성",
+                          f"{hue} · 정답 표기와 같은 색 {role} · 예) {first}", 2.6,
+                          ["'답 N' 정답 표기와 같은 색의 글자·체크 표시 — 정답 층일 가능성",
                            "워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
             for pn, u in items:
                 c.units.setdefault(pn, []).append(u)
