@@ -17,6 +17,7 @@ APP_NAME = "PDF 워터마크 제거기"
 VERSION = "1.0.0"
 FONT = "Malgun Gothic"
 CHECK_ON, CHECK_OFF = "☑", "☐"
+EMPTY_HINT = "PDF 파일을 열어 주세요. (이 창에 PDF를 끌어 놓아도 열립니다)"
 
 
 def make_icon(size: int = 256) -> Image.Image:
@@ -78,8 +79,21 @@ class App(tk.Tk):
         top = ttk.Frame(self, padding=(10, 8))
         top.pack(fill="x")
         ttk.Button(top, text="PDF 열기…", command=self.choose_file).pack(side="left")
-        self.path_var = tk.StringVar(value="PDF 파일을 열어 주세요. (이 창에 PDF를 끌어 놓아도 열립니다)")
+        self.close_btn = ttk.Button(top, text="파일 닫기", command=self.close_file, state="disabled")
+        self.close_btn.pack(side="left", padx=(6, 0))
+        self.path_var = tk.StringVar(value=EMPTY_HINT)
         ttk.Label(top, textvariable=self.path_var, foreground="#555").pack(side="left", padx=12)
+
+        # 본문보다 먼저 배치해야 창이 낮아도 저장 버튼 줄이 잘리지 않는다
+        bottom = ttk.Frame(self, padding=(10, 8))
+        bottom.pack(side="bottom", fill="x")
+        self.save_btn = ttk.Button(bottom, text="선택한 워터마크 제거하고 저장…", style="Accent.TButton",
+                                   command=self.save, state="disabled")
+        self.save_btn.pack(side="right")
+        self.progress = ttk.Progressbar(bottom, length=220, maximum=100)
+        self.progress.pack(side="left")
+        self.status_var = tk.StringVar(value="대기 중")
+        ttk.Label(bottom, textvariable=self.status_var).pack(side="left", padx=10)
 
         body = ttk.PanedWindow(self, orient="horizontal")
         body.pack(fill="both", expand=True, padx=10)
@@ -88,15 +102,19 @@ class App(tk.Tk):
         body.add(left, weight=2)
         ttk.Label(left, text="제거할 수 있는 워터마크 후보", font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 4))
         cols = ("sel", "kind", "detail", "pages", "score")
-        self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
+        box = ttk.Frame(left)
+        box.pack(side="top", fill="both", expand=True)
+        self.tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse")
         for c, t, w, a in (("sel", "제거", 46, "center"), ("kind", "종류", 84, "w"),
                            ("detail", "내용", 210, "w"), ("pages", "페이지", 76, "w"),
                            ("score", "확신도", 54, "center")):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor=a, stretch=(c == "detail"))
-        sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="top", fill="both", expand=True)
+        sb.pack(side="right", fill="y")  # 목록보다 먼저 배치해야 창이 좁아져도 잘리지 않는다
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<MouseWheel>", self._on_tree_wheel)
         self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree.bind("<space>", self._on_space)
@@ -129,16 +147,6 @@ class App(tk.Tk):
         self.canvas.bind("<MouseWheel>", lambda e: self.goto(self.page + (-1 if e.delta > 0 else 1)))
         self.bind("<Left>", lambda e: self.goto(self.page - 1) if self.focus_get() is not self.tree else None)
         self.bind("<Right>", lambda e: self.goto(self.page + 1) if self.focus_get() is not self.tree else None)
-
-        bottom = ttk.Frame(self, padding=(10, 8))
-        bottom.pack(fill="x")
-        self.save_btn = ttk.Button(bottom, text="선택한 워터마크 제거하고 저장…", style="Accent.TButton",
-                                   command=self.save, state="disabled")
-        self.save_btn.pack(side="right")
-        self.progress = ttk.Progressbar(bottom, length=220, maximum=100)
-        self.progress.pack(side="left")
-        self.status_var = tk.StringVar(value="대기 중")
-        ttk.Label(bottom, textvariable=self.status_var).pack(side="left", padx=10)
 
     # ------------------------------------------------------------------ 드래그 앤 드롭 (Windows, 추가 의존성 없음)
     def _enable_drop(self):
@@ -212,20 +220,35 @@ class App(tk.Tk):
             except Exception as e:
                 messagebox.showerror(APP_NAME, f"파일을 열 수 없습니다.\n\n{e}")
                 return
-        if self.wd:
-            self.wd.close()
-        self.wd, self.page = wd, 0
-        self.checked.clear()
-        self.cand_by_id.clear()
-        self.tree.delete(*self.tree.get_children())
+        self._reset()
+        self.wd = wd
         self.path_var.set(path)
-        self.save_btn.configure(state="disabled")
-        self.info_var.set("")
         self.goto(0)
         self._run_bg(self._analyze_job, "분석 중…")
 
+    def close_file(self):
+        if self._busy or not self.wd:
+            return
+        self._reset()
+        self.path_var.set(EMPTY_HINT)
+        self.status_var.set("대기 중")
+        self.refresh_preview()
+
+    def _reset(self):
+        """열려 있는 문서를 닫고(파일 잠금 해제) 화면의 문서별 상태를 비운다."""
+        if self.wd:
+            self.wd.close()
+        self.wd, self.page = None, 0
+        self.checked.clear()
+        self.cand_by_id.clear()
+        self.tree.delete(*self.tree.get_children())
+        self.info_var.set("")
+        self.progress.configure(value=0)
+        self._update_save_state()
+
     def _run_bg(self, fn, msg):
         self._busy = True
+        self.close_btn.configure(state="disabled")
         self.status_var.set(msg)
         self.progress.configure(value=0)
         threading.Thread(target=fn, daemon=True).start()
@@ -311,6 +334,10 @@ class App(tk.Tk):
             if row:
                 self._toggle(row)
 
+    def _on_tree_wheel(self, e):
+        self.tree.yview_scroll(-3 if e.delta > 0 else 3, "units")
+        return "break"  # 기본 동작(한 줄씩)까지 겹쳐 움직이지 않게
+
     def _on_space(self, e):
         sel = self.tree.selection()
         if sel:
@@ -340,6 +367,7 @@ class App(tk.Tk):
 
     def _update_save_state(self):
         self.save_btn.configure(state="normal" if self.checked and not self._busy else "disabled")
+        self.close_btn.configure(state="normal" if self.wd and not self._busy else "disabled")
 
     # ------------------------------------------------------------------ 미리보기
     def goto(self, pn: int):
