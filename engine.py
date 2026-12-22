@@ -16,7 +16,9 @@ from PIL import Image, ImageChops
 
 KEYWORD_RE = re.compile(
     r"water\s*mark|\bdemo\b|draft|\bsample\b|confidential|\btrial\b|evaluation|purchase"
-    r"|proprietary|워터마크|대외비|견본|샘플|기밀|사본|시험판|평가판|초안|www\.|https?://",
+    r"|proprietary|워터마크|대외비|시험판|평가판|www\.|https?://"
+    # 본문에도 흔히 쓰는 낱말은 그 낱말만 따로 찍혀 있을 때만 워터마크 문구로 본다
+    r"|^\W*(?:견본|샘플|기밀|사본|초안)\s*(?:용|본)?\W*$",
     re.I,
 )
 _ID_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-./]{9,}")
@@ -843,7 +845,7 @@ def interpret(data: bytes, res: _Res, boundaries: Optional[list], page_area: flo
                             sy = (py - bounds[1]) / (bounds[3] - bounds[1])
                     out.units.append(Unit("ink", ("ink", hue, spot), path_start, op.end, name="shape",
                                           color=col, appended=appended(path_start), rx=sx, ry=sy,
-                                          alpha=st.alpha, box=sbox))
+                                          alpha=st.alpha, box=sbox, label="stroke" if n in ("S", "s") else ""))
             if path_start is not None and not clip_pending and n != "n" and bounds and bounds[2] > bounds[0] \
                     and bounds[3] > bounds[1]:
                 # 머리글/바닥글 자리의 얇고 긴 가로줄(선을 긋거나 아주 얇은 사각형을 채운 것)
@@ -1091,6 +1093,7 @@ class Candidate:
     preview_page: int
     bbox: Optional[tuple] = None  # preview_page 좌표계(pt, 좌상단 원점)
     default_on: bool = False
+    answer: bool = False        # 해설·정답 층 후보
     units: dict = field(default_factory=dict)   # page -> [Unit]
     annots: dict = field(default_factory=dict)  # page -> [(index, xref)]
 
@@ -1291,7 +1294,7 @@ class WatermarkDoc:
             return True
 
         cands = [c for c in cands if c.kind != "ink" or not covered(c)]
-        cands.sort(key=lambda c: (-c.score, c.pages[0]))
+        cands.sort(key=lambda c: (-c.score, not c.answer, c.pages[0]))  # 같은 점수면 해설 층 후보를 위에
         for i, c in enumerate(cands):
             c.cid = f"c{i}"
         for i, c in enumerate(cands):
@@ -1329,10 +1332,18 @@ class WatermarkDoc:
         out: dict[tuple, list] = {}
         for pn, u in ink:
             c = ckey(u)
-            if c not in seeds or _region(u) != "본문":
+            # 해설·풀이 메모는 쪽 맨 아래나 머리글 띠에도 적히므로 쪽 안이면 모두 포함한다
+            if c not in seeds or (u.ry is not None and not 0 <= u.ry <= 1):
                 continue
-            if u.name == "shape" and not (u.box and (u.box[2] - u.box[0]) * (u.box[3] - u.box[1]) <= 0.01):
-                continue
+            if u.name == "shape":
+                area = (u.box[2] - u.box[0]) * (u.box[3] - u.box[1]) if u.box else None
+                small = area is not None and area <= 0.01
+                dot = area is None and _region(u) == "본문"  # 곡선만으로 채운 점
+                if _region(u) == "머리글":  # 머리글의 장식 도형은 두고 선과 아주 작은 표시만
+                    if not (u.label == "stroke" or (area is not None and area <= 0.0005)):
+                        continue
+                elif not (u.label == "stroke" or small or dot):
+                    continue
             out.setdefault(c, []).append((pn, u))
         if not out:
             return []
@@ -1354,12 +1365,12 @@ class WatermarkDoc:
             if color in bulk:
                 sample = next((u.text.strip() for _, u in items if len(u.text.strip()) >= 4), "")
                 detail = f"{hue} · 본문의 해설 분량 {role} · 예) {sample[:20]}"
-                score, why = 2.3, "본문에 한 가지 색 글자가 많음 — 해설·정답 층일 가능성"
+                score, why = 2.9, "본문에 한 가지 색 글자가 많음 — 해설·정답 층일 가능성"
             else:
                 detail = f"{hue} · 정답 표기와 같은 색 {role} · 예) {first}"
-                score, why = 2.6, "'답 N' 정답 표기와 같은 색의 글자·체크 표시 — 정답 층일 가능성"
+                score, why = 2.9, "'답 N' 정답 표기와 같은 색의 글자·체크 표시 — 정답 층일 가능성"
             c = Candidate("", "ink", KIND_LABEL["ink"], detail, score,
-                          [why, "워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
+                          [why, "워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0], answer=True)
             for pn, u in items:
                 c.units.setdefault(pn, []).append(u)
             cands.append(c)
