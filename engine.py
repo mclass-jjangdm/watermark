@@ -23,6 +23,7 @@ _ID_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-./]{9,}")
 _COPYRIGHT_RE = re.compile(r"©|\(c\)|copyright|all rights reserved", re.I)
 _COPYRIGHT_KO_RE = re.compile(r"저작권|무단\s*(전재|복제|복사)")  # 본문 조각과 구분하려고 문장 길이 조건과 함께만 쓴다
 LIST_THRESHOLD = 2.0     # 이 점수 이상이면 후보 목록에 표시
+BULK_TEXT_CHARS = 150    # 본문에 한 가지 색 글자가 한 쪽에 이만큼 있으면 해설 층 후보
 DEFAULT_ON = 3.0          # 이 점수 이상이면 기본 선택
 
 KIND_LABEL = {
@@ -488,7 +489,11 @@ class _Res:
             v = self.sub("ColorSpace")[0].get(cs_name, "")
             xr = _xref_of(v)
             txt = self.doc.xref_object(xr, compressed=True) if xr else v
-            self._memo[k] = bool(re.match(r"\s*\[\s*/(Separation|DeviceN)\b", txt or ""))
+            spot = bool(re.match(r"\s*\[\s*/(Separation|DeviceN)\b", txt or ""))
+            # 검정·CMY 같은 공정색 이름의 Separation은 평범한 인쇄 잉크라 별색 층이 아니다
+            if re.match(r"\s*\[\s*/Separation\s*/(Black|Cyan|Magenta|Yellow|All)(?![\w#])", txt or ""):
+                spot = False
+            self._memo[k] = spot
         return self._memo[k]
 
     def hue_of(self, rgb, cs_name: Optional[str]) -> Optional[str]:
@@ -1303,9 +1308,9 @@ class WatermarkDoc:
 
     @staticmethod
     def _answer_candidates(groups: dict, total: int) -> list:
-        """본문에 '답 N'(정답 표기)이 있으면, 그 글자와 정확히 같은 색의 본문 글자·작은 도형(정답 체크 등)을
-        하나의 후보로 묶는다. 묶인 개체는 일반 색상 묶음(groups)에서 뺀다."""
-        ink = [(pn, u) for k, items in groups.items() if k[0] == "ink" for pn, u in items]
+        """본문에 '답 N'(정답 표기)이 있거나 한 색의 글자가 한 쪽에 많이(해설 분량) 있으면, 그 글자와
+        정확히 같은 색의 본문 글자·작은 도형(정답 체크 등)을 하나의 후보로 묶는다. 묶인 개체는 groups에서 뺀다."""
+        ink = [(pn, u) for k, items in groups.items() if k[0] == "ink" and not k[2] for pn, u in items]  # 별색 층은 통째로 다룬다
 
         def ckey(u):
             return tuple(round(x, 2) for x in u.color) if u.color else None
@@ -1313,6 +1318,14 @@ class WatermarkDoc:
         ans_re = re.compile(r"(정답|답)(\s*[\d,.\-]+)?")
         seeds = {ckey(u) for _pn, u in ink
                  if u.name != "shape" and ckey(u) and _region(u) == "본문" and ans_re.fullmatch(u.text.strip())}
+        # 본문에 채도 있는 한 색 글자가 해설만큼 많은 경우(한 쪽짜리 문서처럼 반복 근거가 없어도 잡는다)
+        chars_by: dict[tuple, float] = {}
+        for pn, u in ink:
+            c = ckey(u)
+            if u.name != "shape" and c and max(c) - min(c) >= 0.3 and _region(u) == "본문":
+                chars_by[(pn, c)] = chars_by.get((pn, c), 0) + u.size
+        bulk = {c for (_pn, c), n in chars_by.items() if n >= BULK_TEXT_CHARS} - seeds
+        seeds |= bulk
         out: dict[tuple, list] = {}
         for pn, u in ink:
             c = ckey(u)
@@ -1330,7 +1343,7 @@ class WatermarkDoc:
                 if not groups[key]:
                     del groups[key]
         cands = []
-        for items in out.values():
+        for color, items in out.items():
             u0 = items[0][1]
             hue = u0.key[1]
             chars = int(sum(u.size for _, u in items if u.name != "shape"))
@@ -1338,10 +1351,15 @@ class WatermarkDoc:
             role = " · ".join(([f"글자 약 {chars}자"] if chars else []) + ([f"도형 {shapes_n}개"] if shapes_n else []))
             first = next((u.text.strip() for _, u in items if ans_re.fullmatch(u.text.strip())), "")
             pages = sorted({pn for pn, _ in items})
-            c = Candidate("", "ink", KIND_LABEL["ink"],
-                          f"{hue} · 정답 표기와 같은 색 {role} · 예) {first}", 2.6,
-                          ["'답 N' 정답 표기와 같은 색의 글자·체크 표시 — 정답 층일 가능성",
-                           "워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
+            if color in bulk:
+                sample = next((u.text.strip() for _, u in items if len(u.text.strip()) >= 4), "")
+                detail = f"{hue} · 본문의 해설 분량 {role} · 예) {sample[:20]}"
+                score, why = 2.3, "본문에 한 가지 색 글자가 많음 — 해설·정답 층일 가능성"
+            else:
+                detail = f"{hue} · 정답 표기와 같은 색 {role} · 예) {first}"
+                score, why = 2.6, "'답 N' 정답 표기와 같은 색의 글자·체크 표시 — 정답 층일 가능성"
+            c = Candidate("", "ink", KIND_LABEL["ink"], detail, score,
+                          [why, "워터마크는 아닐 수 있으니 미리보기로 확인하세요"], pages, pages[0])
             for pn, u in items:
                 c.units.setdefault(pn, []).append(u)
             cands.append(c)
